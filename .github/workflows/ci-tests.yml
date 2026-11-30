@@ -1,0 +1,37 @@
+name: CI Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Run STL self-test, JS check & Low-risk assertions
+        run: |
+          python -m pip install --upgrade pip numpy
+          python -m py_compile orca_hsw_studio_any.py
+          python orca_hsw_studio_any.py
+          python - << 'PYEOF'
+          import pathlib, re, subprocess
+          src = pathlib.Path("orca_hsw_studio_any.py").read_text(encoding="utf-8")
+          for forbidden in ("urllib", "os.environ", "globals(", "subprocess", "ctypes"):
+              assert forbidden not in src, f"Forbidden token found: {forbidden}"
+          assert not re.search(r"\.innerHTML\b", src)
+          ns = {}
+          exec(compile(src, "orca_hsw_studio_any.py", "exec"), ns)
+          for k in ("CONFIG_UI_HTML", "PANEL_HTML_TEMPLATE"):
+              js = re.findall(r"<script[^>]*>(.*?)</script>", ns[k], re.S)[0]
+              r = subprocess.run(["node", "--check"], input=js.encode("utf-8"), capture_output=True)
+              assert r.returncode == 0, r.stderr.decode()
+          print("CI validation PASSED!")
+          PYEOF
