@@ -1,8 +1,8 @@
-# Orca HSW Studio — v1.0.0
+# Orca HSW Studio — v2.0.0
 
-> **100% Offline · Pure Python + NumPy (No OpenSCAD) · Low Risk · 8 Languages**
+> **100% Offline · HSW (23.6 mm) + openGrid (28.0 mm) · Pure Python + NumPy · Low Risk**
 
-Parametric **Honeycomb Storage Wall (HSW)** generator built natively for OrcaSlicer 2.5+. Generate watertight binary STL panels (official RostaP `20.0 mm` / `23.6 mm` pitch), auto-split large walls to fit your active printer's real build plate, punch out space for wall outlets or switches in an interactive 2D preview, and generate calibrated connectors, spring clips, hooks, shelves, Gridfinity-on-HSW shelves, and IKEA SKÅDIS adapters in 1 click.
+Parametric wall-storage studio built natively for OrcaSlicer 2.5+. Generate watertight binary STLs and **multi-object `.3MF` full wall kits** for both **Honeycomb Storage Wall (HSW)** and **openGrid**, convert any 3D model on your OrcaSlicer build plate into a snap-in wall accessory, and design calibrated connectors, spring clips, magnetic hex bit holders, snap-in cable organizers, hooks, 45° shelves, Gridfinity-on-HSW shelves, and IKEA SKÅDIS adapters.
 
 ![Orca HSW Studio Overview](https://raw.githubusercontent.com/hdonin/orca-hsw-studio/main/img/hsw.png)
 
@@ -12,28 +12,19 @@ Parametric **Honeycomb Storage Wall (HSW)** generator built natively for OrcaSli
 2. Open **Menu (☰) → Plugins** and **tick the checkbox** next to **Orca HSW Studio**.
 3. The **Orca HSW Studio** side panel opens automatically (or switch to the top **HSW Studio** tab in **Plugins → Configure**).
 
-## 🚀 What's Included in v1.0.0
+## ✨ What's New in v2.0.0
 
-### 1. Wall Planner, Live Printer-Bed Auto-Split & Obstacle Cutouts
-- Automatically reads your currently selected printer and real `printable_area` from OrcaSlicer, splits large walls (e.g., `600 × 400 mm`) into bed-safe tiles, and computes an exact **Connector BOM & PLA weight estimate**.
-- Click hexagons in the live 2D preview to cut out wall outlets, light switches, or L-shaped corners.
-- Includes **Economy/Lite mode** (~20% less filament), closed rectangular frame option, and subtle `FRONT ↑` orientation mark.
+- **🔄 Convert Any Plate Model → Wall Accessory:** Reads any 3D object on your OrcaSlicer plate via NumPy zero-copy and welds pitch-aligned HSW (`40.88 mm`) or openGrid (`28.0 mm`) mounting plugs (or KYZ V2 spring clips) onto the back or bottom face.
+- **🔲 Second Open Standard — `openGrid` (28.0 mm):** Switch globally between **HSW (23.6 mm)** and **openGrid (28.0 mm)** panels, Auto-Split, obstacle cutouts, and snap connectors.
+- **📦 Multi-Object `.3MF` Full Wall Kit Export:** Export all Auto-Split panels plus the full connector kit in a single standards-compliant `.3MF` file ready for multi-plate slicing.
+- **🧲 Magnetic Hex Bit Holder (`1/4"` & `4 mm`):** Parametric hex bit organizer with bottom neodymium magnet pockets (`6–15 mm`) mounted directly on HSW/openGrid pitch.
+- **🔌 Snap-In Cable Organizer:** Multi-channel (`1–6` channels, `4–18 mm` diameter) front-entry cable clips — route USB and power cables without unplugging.
 
 ![Wall Planner & Auto-Split](https://raw.githubusercontent.com/hdonin/orca-hsw-studio/main/img/hsw1.png)
 
-### 2. 1-Click Tolerance Calibration, Connectors & KYZ V2 Spring Clips
-- Print a fast 5-slot **Tolerance Calibration Strip** (`-0.10` to `+0.22 mm`) with clean 10 mm bed separation and built-in **anti-elephant's-foot chamfer**, then save your printer's ideal clearance.
-- Complete connector suite: `1-Way`, `2-Way`, `4-Way`, `M3/M4` countersunk wall mounts, **KYZ V2-style one-way spring clips**, **Insert Puller Tool**, and `1U / 2U` direct `13.4 mm` mini-modules.
-
 ![Connectors, Clips & Calibration](https://raw.githubusercontent.com/hdonin/orca-hsw-studio/main/img/hsw2.png)
 
-### 3. Hooks, 45° Label Shelves & Ecosystem Bridges
-- Empty inserts (`20 mm → 13.4 mm`), outward-oriented single/double multi-hex hooks (`40.88 × 23.6 mm`), multi-slot tool/pliers holder, mini shelf with **45° angled label lip**, **Gridfinity-on-HSW shelves (42 mm grid)**, and **HSW ↔ IKEA SKÅDIS (40 mm)** adapters.
-
 ![Accessories & Bridges](https://raw.githubusercontent.com/hdonin/orca-hsw-studio/main/img/hsw3.png)
-
-### 4. Native Light/Dark Theme, Visual Config UI & 8 Languages
-- Syncs live with OrcaSlicer's Light/Dark mode and auto-detects language (EN, PT-BR, ES, DE, FR, IT, ZH-CN, JA) with a clean visual HTML Configuration screen.
 
 ![Settings & Dark Mode](https://raw.githubusercontent.com/hdonin/orca-hsw-studio/main/img/hsw4.png)
 
@@ -41,4 +32,4 @@ Parametric **Honeycomb Storage Wall (HSW)** generator built natively for OrcaSli
 
 ## 🔒 Privacy & Security
 - **100% Offline:** Zero network calls (`0 urllib`), zero external binaries (no OpenSCAD), and **Low risk** verified.
-- **Open Source (MIT):** Source code, `LICENSE`, and `SECURITY.md` at [hdonin/orca-hsw-studio](https://github.com/hdonin/orca-hsw-studio).
+- **Open Source (MIT):** [hdonin/orca-hsw-studio](https://github.com/hdonin/orca-hsw-studio).
