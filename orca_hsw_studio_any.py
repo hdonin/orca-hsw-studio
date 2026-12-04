@@ -2,10 +2,10 @@
 # requires-python = ">=3.12"
 # dependencies = ["numpy"]
 # [tool.orcaslicer.plugin]
-# name = "Orca HSW Studio"
+# name = "Orca Honeycomb Storage Wall (HSW) Studio"
 # description = "100% offline parametric Honeycomb Storage Wall (HSW) & openGrid (28mm) studio for OrcaSlicer 2.5+. Generates watertight binary STLs & multi-object .3MF wall kits with live printer-bed Auto-Split, interactive 2D obstacle cutouts, Convert Any Plate Model to HSW Accessory, 1-click tolerance calibration strip, KYZ V2 spring clips, magnetic hex bit holders, snap-in cable organizers, Gridfinity-on-HSW shelves, and IKEA SKADIS adapters."
 # author = "sevenlabs3d"
-# version = "2.0.0"
+# version = "2.1.0"
 # ///
 """
 Orca HSW Studio — v2.0.0 (by sevenlabs3d)
@@ -35,8 +35,8 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "2.0.0"
-PLUGIN_NAME = "Orca HSW Studio"
+PLUGIN_VERSION = "2.1.0"
+PLUGIN_NAME = "Orca Honeycomb Storage Wall (HSW) Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
 # Official RostaP Honeycomb Storage Wall geometric constants (mm)
@@ -55,6 +55,15 @@ OPENGRID_PITCH = 28.0
 OPENGRID_HOLE = 21.2
 OPENGRID_DEPTH_STD = 6.8
 OPENGRID_DEPTH_LITE = 4.0
+MULTIBOARD_PITCH = 25.0
+MULTIBOARD_HOLE_FLAT = 18.0
+MULTIBOARD_DEPTH_STD = 6.4
+MULTIBOARD_DEPTH_LITE = 4.4
+SKADIS_PITCH_X = 40.0
+SKADIS_PITCH_Y = 20.0
+SKADIS_SLOT_W = 5.0
+SKADIS_SLOT_H = 15.0
+SKADIS_DEPTH = 5.0
 
 GRIDFINITY_PITCH = 42.0
 SKADIS_PITCH = 40.0
@@ -356,6 +365,207 @@ def square_vertices(cx: float, cy: float, size: float) -> List[Tuple[float, floa
     return [(cx - h, cy - h), (cx + h, cy - h), (cx + h, cy + h), (cx - h, cy + h)]
 
 
+
+def octagon_vertices(cx: float, cy: float, flat_to_flat: float) -> List[Tuple[float, float]]:
+    r = (flat_to_flat * 0.5) / math.cos(math.pi / 8.0)
+    return [(cx + r * math.cos(math.pi / 8.0 + k * math.pi / 4.0), cy + r * math.sin(math.pi / 8.0 + k * math.pi / 4.0)) for k in range(8)]
+
+
+def rect_vertices(cx: float, cy: float, w: float, h: float) -> List[Tuple[float, float]]:
+    hw, hh = w * 0.5, h * 0.5
+    return [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
+
+
+def export_multicolor_wall_3mf_bytes(
+    parts: Sequence[Tuple[str, MeshBuilder, str]],
+) -> bytes:
+    """
+    Build a standards-compliant OrcaSlicer / Bambu Studio 2-color .3MF assembly
+    using <m:colorgroup> + per-triangle pid/p1 + Metadata/model_settings.config
+    (without project_settings.config so user printer G-code is never overwritten).
+    """
+    valid: List[Tuple[str, Any, str]] = []
+    gmin = [float("inf"), float("inf"), float("inf")]
+    for name, mb, hex_c in parts:
+        tris = mb.build_array()
+        if len(tris) == 0:
+            continue
+        hc = str(hex_c or "#3B82F6").strip().upper()
+        if not re.fullmatch(r"#[0-9A-F]{6}", hc):
+            hc = "#3B82F6"
+        valid.append((name, tris, hc))
+        pts = tris.reshape(-1, 3)
+        mn = pts.min(axis=0)
+        gmin[0] = min(gmin[0], float(mn[0]))
+        gmin[1] = min(gmin[1], float(mn[1]))
+        gmin[2] = min(gmin[2], float(mn[2]))
+    if not valid:
+        return b""
+
+    palette: List[str] = []
+    c2i: Dict[str, int] = {}
+    obj_xml: List[str] = []
+    comps: List[Tuple[int, str, int]] = []
+    oid = 2
+    for name, tris, hc in valid:
+        if hc not in c2i:
+            c2i[hc] = len(palette)
+            palette.append(hc)
+        ci = c2i[hc]
+        pts = tris.reshape(-1, 3).astype(np.float64)
+        pts[:, 0] -= gmin[0]
+        pts[:, 1] -= gmin[1]
+        pts[:, 2] -= gmin[2]
+        uniq_v, inv = np.unique(np.round(pts, 4), axis=0, return_inverse=True)
+        t_idx = inv.reshape(-1, 3)
+        v_s = "".join(f'<vertex x="{v[0]:.4f}" y="{v[1]:.4f}" z="{v[2]:.4f}"/>' for v in uniq_v)
+        t_s = "".join(f'<triangle v1="{int(t[0])}" v2="{int(t[1])}" v3="{int(t[2])}" pid="1" p1="{ci}"/>' for t in t_idx)
+        sn = re.sub(r'[<>&"\']', "", str(name or f"part_{oid}"))[:64]
+        obj_xml.append(f'<object id="{oid}" name="{sn}" type="model"><mesh><vertices>{v_s}</vertices><triangles>{t_s}</triangles></mesh></object>')
+        comps.append((oid, sn, ci + 1))
+        oid += 1
+
+    asm_id = oid
+    comp_xml = "".join(f'<component objectid="{c[0]}"/>' for c in comps)
+    obj_xml.append(f'<object id="{asm_id}" name="HSW_Wall_Labels" type="model"><components>{comp_xml}</components></object>')
+    col_xml = "".join(f'<m:color color="{h}FF"/>' for h in palette)
+    model_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<model unit="millimeter" xml:lang="en-US" '
+        'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+        'xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">\n'
+        f'  <metadata name="Application">Orca HSW Studio v{PLUGIN_VERSION}</metadata>\n'
+        f'  <resources><m:colorgroup id="1">{col_xml}</m:colorgroup>{"".join(obj_xml)}</resources>\n'
+        f'  <build><item objectid="{asm_id}" transform="1 0 0 0 1 0 0 0 1 0 0 0"/></build>\n'
+        '</model>'
+    )
+    parts_cfg = "".join(
+        f'    <part id="{c[0]}" subtype="normal_part"><metadata key="name" value="{c[1]}"/><metadata key="extruder" value="{c[2]}"/></part>\n'
+        for c in comps
+    )
+    ms_xml = f'<?xml version="1.0" encoding="UTF-8"?>\n<config>\n  <object id="{asm_id}"><metadata key="name" value="HSW_Wall_Labels"/>\n{parts_cfg}  </object>\n</config>\n'
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+        '<Default Extension="config" ContentType="text/xml"/>'
+        '</Types>'
+    )
+    rels_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+        '</Relationships>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("[Content_Types].xml", ct_xml)
+        zf.writestr("_rels/.rels", rels_xml)
+        zf.writestr("3D/3dmodel.model", model_xml)
+        zf.writestr("Metadata/model_settings.config", ms_xml)
+    return buf.getvalue()
+
+
+_LBL_FONT: Dict[str, List[List[Tuple[float, float]]]] = {
+    "A": [[(0.0,0.0),(0.35,1.0),(0.7,0.0)],[(0.14,0.36),(0.56,0.36)]],
+    "B": [[(0.0,0.0),(0.0,1.0),(0.48,1.0),(0.62,0.84),(0.62,0.64),(0.48,0.52),(0.0,0.52)],[(0.48,0.52),(0.66,0.38),(0.66,0.14),(0.48,0.0),(0.0,0.0)]],
+    "C": [[(0.64,0.84),(0.48,1.0),(0.18,1.0),(0.0,0.80),(0.0,0.20),(0.18,0.0),(0.48,0.0),(0.64,0.16)]],
+    "D": [[(0.0,0.0),(0.0,1.0),(0.44,1.0),(0.64,0.78),(0.64,0.22),(0.44,0.0),(0.0,0.0)]],
+    "E": [[(0.60,1.0),(0.0,1.0),(0.0,0.0),(0.60,0.0)],[(0.0,0.52),(0.48,0.52)]],
+    "F": [[(0.60,1.0),(0.0,1.0),(0.0,0.0)],[(0.0,0.52),(0.46,0.52)]],
+    "G": [[(0.64,0.84),(0.48,1.0),(0.18,1.0),(0.0,0.80),(0.0,0.20),(0.18,0.0),(0.50,0.0),(0.64,0.18),(0.64,0.46),(0.36,0.46)]],
+    "H": [[(0.0,0.0),(0.0,1.0)],[(0.62,0.0),(0.62,1.0)],[(0.0,0.52),(0.62,0.52)]],
+    "I": [[(0.10,1.0),(0.46,1.0)],[(0.28,1.0),(0.28,0.0)],[(0.10,0.0),(0.46,0.0)]],
+    "J": [[(0.56,1.0),(0.56,0.22),(0.40,0.0),(0.16,0.0),(0.0,0.18)]],
+    "K": [[(0.0,0.0),(0.0,1.0)],[(0.62,1.0),(0.0,0.44)],[(0.18,0.58),(0.64,0.0)]],
+    "L": [[(0.0,1.0),(0.0,0.0),(0.58,0.0)]],
+    "M": [[(0.0,0.0),(0.0,1.0),(0.35,0.36),(0.70,1.0),(0.70,0.0)]],
+    "N": [[(0.0,0.0),(0.0,1.0),(0.62,0.0),(0.62,1.0)]],
+    "O": [[(0.18,0.0),(0.46,0.0),(0.64,0.20),(0.64,0.80),(0.46,1.0),(0.18,1.0),(0.0,0.80),(0.0,0.20),(0.18,0.0)]],
+    "P": [[(0.0,0.0),(0.0,1.0),(0.46,1.0),(0.62,0.84),(0.62,0.62),(0.46,0.46),(0.0,0.46)]],
+    "Q": [[(0.18,0.0),(0.46,0.0),(0.64,0.20),(0.64,0.80),(0.46,1.0),(0.18,1.0),(0.0,0.80),(0.0,0.20),(0.18,0.0)],[(0.40,0.24),(0.68,-0.04)]],
+    "R": [[(0.0,0.0),(0.0,1.0),(0.46,1.0),(0.62,0.84),(0.62,0.62),(0.46,0.48),(0.0,0.48)],[(0.32,0.48),(0.64,0.0)]],
+    "S": [[(0.62,0.84),(0.46,1.0),(0.16,1.0),(0.0,0.84),(0.0,0.66),(0.16,0.54),(0.46,0.46),(0.62,0.32),(0.62,0.14),(0.46,0.0),(0.14,0.0),(0.0,0.16)]],
+    "T": [[(0.0,1.0),(0.64,1.0)],[(0.32,1.0),(0.32,0.0)]],
+    "U": [[(0.0,1.0),(0.0,0.20),(0.18,0.0),(0.46,0.0),(0.64,0.20),(0.64,1.0)]],
+    "V": [[(0.0,1.0),(0.32,0.0),(0.64,1.0)]],
+    "W": [[(0.0,1.0),(0.16,0.0),(0.36,0.58),(0.56,0.0),(0.72,1.0)]],
+    "X": [[(0.0,1.0),(0.62,0.0)],[(0.62,1.0),(0.0,0.0)]],
+    "Y": [[(0.0,1.0),(0.32,0.48),(0.64,1.0)],[(0.32,0.48),(0.32,0.0)]],
+    "Z": [[(0.0,1.0),(0.62,1.0),(0.0,0.0),(0.62,0.0)]],
+    "0": [[(0.18,0.0),(0.44,0.0),(0.60,0.20),(0.60,0.80),(0.44,1.0),(0.18,1.0),(0.0,0.80),(0.0,0.20),(0.18,0.0)],[(0.10,0.16),(0.50,0.84)]],
+    "1": [[(0.12,0.78),(0.32,1.0),(0.32,0.0)],[(0.10,0.0),(0.56,0.0)]],
+    "2": [[(0.0,0.80),(0.18,1.0),(0.44,1.0),(0.60,0.82),(0.60,0.60),(0.0,0.0),(0.62,0.0)]],
+    "3": [[(0.0,0.84),(0.16,1.0),(0.44,1.0),(0.60,0.84),(0.60,0.64),(0.42,0.52),(0.24,0.52)],[(0.42,0.52),(0.62,0.38),(0.62,0.16),(0.44,0.0),(0.16,0.0),(0.0,0.16)]],
+    "4": [[(0.46,0.0),(0.46,1.0),(0.0,0.34),(0.64,0.34)]],
+    "5": [[(0.58,1.0),(0.04,1.0),(0.02,0.56),(0.44,0.56),(0.60,0.40),(0.60,0.16),(0.44,0.0),(0.14,0.0),(0.0,0.16)]],
+    "6": [[(0.56,0.86),(0.40,1.0),(0.18,1.0),(0.0,0.78),(0.0,0.18),(0.18,0.0),(0.44,0.0),(0.60,0.18),(0.60,0.42),(0.44,0.56),(0.0,0.56)]],
+    "7": [[(0.0,1.0),(0.62,1.0),(0.22,0.0)]],
+    "8": [[(0.18,0.52),(0.44,0.52),(0.58,0.66),(0.58,0.84),(0.44,1.0),(0.18,1.0),(0.04,0.84),(0.04,0.66),(0.18,0.52)],[(0.18,0.52),(0.0,0.36),(0.0,0.16),(0.18,0.0),(0.44,0.0),(0.62,0.16),(0.62,0.36),(0.44,0.52)]],
+    "9": [[(0.04,0.14),(0.20,0.0),(0.44,0.0),(0.60,0.22),(0.60,0.82),(0.44,1.0),(0.18,1.0),(0.0,0.82),(0.0,0.58),(0.18,0.44),(0.60,0.44)]],
+    "-": [[(0.08,0.50),(0.54,0.50)]], ".": [[(0.16,0.0),(0.28,0.0),(0.28,0.12),(0.16,0.12),(0.16,0.0)]],
+    "/": [[(0.04,0.0),(0.52,1.0)]], "+": [[(0.06,0.50),(0.56,0.50)],[(0.31,0.24),(0.31,0.76)]],
+    "#": [[(0.14,0.0),(0.24,1.0)],[(0.42,0.0),(0.52,1.0)],[(0.04,0.34),(0.60,0.34)],[(0.08,0.68),(0.64,0.68)]],
+}
+
+_LBL_ICONS: Dict[str, List[List[Tuple[float, float]]]] = {
+    "screw": [[(0.15,0.92),(0.85,0.92),(0.85,0.72),(0.15,0.72),(0.15,0.92)],[(0.38,0.72),(0.38,0.16),(0.50,0.04),(0.62,0.16),(0.62,0.72)],[(0.32,0.52),(0.68,0.44)],[(0.32,0.34),(0.68,0.26)]],
+    "wrench": [[(0.18,0.14),(0.62,0.58)],[(0.56,0.88),(0.76,0.92),(0.92,0.76),(0.88,0.56),(0.70,0.52),(0.58,0.64),(0.74,0.74)]],
+    "drill": [[(0.38,0.96),(0.62,0.96),(0.62,0.22),(0.50,0.04),(0.38,0.22),(0.38,0.96)],[(0.38,0.74),(0.62,0.60)],[(0.38,0.50),(0.62,0.36)]],
+    "hex": [[(0.50,0.94),(0.88,0.72),(0.88,0.28),(0.50,0.06),(0.12,0.28),(0.12,0.72),(0.50,0.94)],[(0.50,0.68),(0.66,0.59),(0.66,0.41),(0.50,0.32),(0.34,0.41),(0.34,0.59),(0.50,0.68)]],
+    "bolt": [[(0.20,0.92),(0.80,0.92),(0.80,0.68),(0.20,0.68),(0.20,0.92)],[(0.38,0.68),(0.38,0.08),(0.62,0.08),(0.62,0.68)]],
+    "sd": [[(0.20,0.08),(0.80,0.08),(0.80,0.76),(0.64,0.92),(0.20,0.92),(0.20,0.08)],[(0.34,0.86),(0.34,0.66)],[(0.50,0.86),(0.50,0.66)]],
+    "usb": [[(0.26,0.08),(0.74,0.08),(0.74,0.56),(0.26,0.56),(0.26,0.08)],[(0.34,0.56),(0.34,0.92),(0.66,0.92),(0.66,0.56)]],
+    "scissors": [[(0.24,0.12),(0.78,0.88)],[(0.76,0.12),(0.22,0.88)]],
+}
+
+
+def _extrude_stroke_seg(mb: MeshBuilder, pts: Sequence[Tuple[float, float]], w: float, z0: float, z1: float) -> None:
+    hw = max(0.28, w * 0.5)
+    for i in range(len(pts) - 1):
+        x0, y0 = pts[i]
+        x1, y1 = pts[i + 1]
+        dx, dy = x1 - x0, y1 - y0
+        ln = math.hypot(dx, dy)
+        if ln < 1e-5:
+            continue
+        nx, ny = -dy / ln * hw, dx / ln * hw
+        ex, ey = dx / ln * (hw * 0.4), dy / ln * (hw * 0.4)
+        quad = [(x0 - ex - nx, y0 - ey - ny), (x1 + ex - nx, y1 + ey - ny), (x1 + ex + nx, y1 + ey + ny), (x0 - ex + nx, y0 - ey + ny)]
+        mb.add_prism(quad, z0, z1)
+
+
+def _add_wall_label_text(mb: MeshBuilder, text: str, cx: float, cy: float, max_w: float, ch: float, z0: float, z1: float) -> None:
+    s = str(text or "").strip().upper()
+    if not s:
+        return
+    s = s.translate(str.maketrans("ÁÀÂÃÄÉÈÊËÍÌÎÏÓÒÔÕÖÚÙÛÜÇÑ", "AAAAAEEEEIIIIOOOOOUUUUCN"))
+    adv = 0.85
+    units = max(0.7, len(s) * adv - 0.18)
+    h = max(2.2, min(ch, max_w / units))
+    sw = max(0.52, h * 0.17)
+    x_cur = cx - (units * h) * 0.5
+    y_b = cy - h * 0.5
+    for c in s:
+        if c == " ":
+            x_cur += adv * h * 0.6
+            continue
+        for st in _LBL_FONT.get(c, []):
+            _extrude_stroke_seg(mb, [(x_cur + px * h, y_b + py * h) for px, py in st], sw, z0, z1)
+        x_cur += adv * h
+
+
+def _add_wall_label_icon(mb: MeshBuilder, icon: str, cx: float, cy: float, sz: float, z0: float, z1: float) -> None:
+    strokes = _LBL_ICONS.get(str(icon or "").lower())
+    if not strokes:
+        return
+    sw = max(0.52, sz * 0.12)
+    x0, y0 = cx - sz * 0.5, cy - sz * 0.5
+    for st in strokes:
+        _extrude_stroke_seg(mb, [(x0 + px * sz, y0 + py * sz) for px, py in st], sw, z0, z1)
+
+
 def hex_cell_center(col: int, row: int, pitch_y: float = HSW_PITCH_Y) -> Tuple[float, float]:
     pitch_x = pitch_y * math.sqrt(3.0) / 2.0
     cx = col * pitch_x
@@ -379,12 +589,14 @@ class HSWGeometryEngine:
         eff_bed_w = max(80.0, bed_w_mm - 2.0 * margin_mm)
         eff_bed_h = max(80.0, bed_h_mm - 2.0 * margin_mm)
 
-        if wall_system == "opengrid":
-            pitch = OPENGRID_PITCH
-            max_cols = max(2, int(eff_bed_w // pitch))
-            max_rows = max(2, int(eff_bed_h // pitch))
-            total_cols = max(2, int(round(max(60.0, wall_w_mm) / pitch)))
-            total_rows = max(2, int(round(max(60.0, wall_h_mm) / pitch)))
+        if wall_system in ("opengrid", "multiboard", "skadis"):
+            pitch_x = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else SKADIS_PITCH_X)
+            pitch_y = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else SKADIS_PITCH_Y)
+            pitch = pitch_x
+            max_cols = max(2, int(eff_bed_w // pitch_x))
+            max_rows = max(2, int(eff_bed_h // pitch_y))
+            total_cols = max(2, int(round(max(60.0, wall_w_mm) / pitch_x)))
+            total_rows = max(2, int(round(max(60.0, wall_h_mm) / pitch_y)))
             tiles_x = max(1, math.ceil(total_cols / max_cols))
             tiles_y = max(1, math.ceil(total_rows / max_rows))
             col_splits, rem_c = [], total_cols
@@ -398,9 +610,9 @@ class HSWGeometryEngine:
             tiles = []
             for ty, r_cnt in enumerate(row_splits):
                 for tx, c_cnt in enumerate(col_splits):
-                    tw, th = round(c_cnt * pitch, 1), round(r_cnt * pitch, 1)
+                    tw, th = round(c_cnt * pitch_x, 1), round(r_cnt * pitch_y, 1)
                     tiles.append({"tile_id": f"R{ty+1}C{tx+1}", "cols": c_cnt, "rows": r_cnt, "width_mm": tw, "height_mm": th, "fits_bed": (tw <= eff_bed_w + 1.0 and th <= eff_bed_h + 1.0)})
-            actual_w, actual_h = round(total_cols * pitch, 1), round(total_rows * pitch, 1)
+            actual_w, actual_h = round(total_cols * pitch_x, 1), round(total_rows * pitch_y, 1)
             g_per_cell = 1.6 if economy_mode else 2.4
         else:
             pitch_y = HSW_PITCH_Y
@@ -476,6 +688,10 @@ class HSWGeometryEngine:
     ) -> MeshBuilder:
         if wall_system == "opengrid":
             return HSWGeometryEngine.build_opengrid_panel(cols, rows, economy_mode, frame_border, excluded_cells)
+        if wall_system == "multiboard":
+            return HSWGeometryEngine.build_multiboard_panel(cols, rows, economy_mode, frame_border, excluded_cells)
+        if wall_system == "skadis":
+            return HSWGeometryEngine.build_skadis_panel(cols, rows, frame_border, excluded_cells)
 
         cols = max(1, min(30, int(cols)))
         rows = max(1, min(30, int(rows)))
@@ -587,6 +803,197 @@ class HSWGeometryEngine:
         return mb
 
     @staticmethod
+    def build_multiboard_panel(
+        cols: int = 8,
+        rows: int = 8,
+        lite_mode: bool = False,
+        frame_border: bool = False,
+        excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
+    ) -> MeshBuilder:
+        """v2.1.0: Native Multiboard (25.0 mm pitch) modular octagonal-hole wall tile (watertight)."""
+        cols = max(1, min(24, int(cols)))
+        rows = max(1, min(24, int(rows)))
+        depth = MULTIBOARD_DEPTH_LITE if lite_mode else MULTIBOARD_DEPTH_STD
+        excl = {(int(it[0]), int(it[1])) for it in (excluded_cells or []) if isinstance(it, (list, tuple)) and len(it) >= 2}
+        mb = MeshBuilder()
+        active: List[Tuple[float, float]] = []
+        for c in range(cols):
+            for r in range(rows):
+                if (c, r) in excl:
+                    continue
+                cx, cy = c * MULTIBOARD_PITCH, r * MULTIBOARD_PITCH
+                active.append((cx, cy))
+                outer_oct = square_vertices(cx, cy, MULTIBOARD_PITCH)
+                inner_oct = octagon_vertices(cx, cy, MULTIBOARD_HOLE_FLAT)
+                # Use 8-point outer ring matching 8-point octagon hole for clean watertight loft!
+                outer_8 = octagon_vertices(cx, cy, MULTIBOARD_PITCH)
+                mb.add_hollow_ring_prism(outer_8, inner_oct, 0.0, depth)
+                # Corner bridge webbing to square cell footprint
+                s = MULTIBOARD_PITCH * 0.5
+                mb.add_box(cx - s, cy - s, 0.0, cx - s + 3.2, cy - s + 3.2, depth)
+                mb.add_box(cx + s - 3.2, cy - s, 0.0, cx + s, cy - s + 3.2, depth)
+                mb.add_box(cx - s, cy + s - 3.2, 0.0, cx - s + 3.2, cy + s, depth)
+                mb.add_box(cx + s - 3.2, cy + s - 3.2, 0.0, cx + s, cy + s, depth)
+        if not active:
+            mb.add_hollow_ring_prism(octagon_vertices(0.0, 0.0, MULTIBOARD_PITCH), octagon_vertices(0.0, 0.0, MULTIBOARD_HOLE_FLAT), 0.0, depth)
+        if frame_border and active:
+            xs = [p[0] for p in active]
+            ys = [p[1] for p in active]
+            h = MULTIBOARD_PITCH * 0.5
+            bw = 2.4
+            mb.add_box(min(xs) - h - bw, min(ys) - h - bw, 0.0, max(xs) + h + bw, min(ys) - h, depth)
+            mb.add_box(min(xs) - h - bw, max(ys) + h, 0.0, max(xs) + h + bw, max(ys) + h + bw, depth)
+            mb.add_box(min(xs) - h - bw, min(ys) - h, 0.0, min(xs) - h, max(ys) + h, depth)
+            mb.add_box(max(xs) + h, min(ys) - h, 0.0, max(xs) + h + bw, max(ys) + h, depth)
+        return mb
+
+    @staticmethod
+    def build_multiboard_connector(
+        kind: str = "2way",
+        clearance_mm: float = 0.12,
+        anti_elephant_chamfer: float = 0.4,
+    ) -> MeshBuilder:
+        """v2.1.0: Snap connector for Multiboard 25mm octagonal tiles (1-way, 2-way, 4-way)."""
+        mb = MeshBuilder()
+        plug = max(16.8, MULTIBOARD_HOLE_FLAT - clearance_mm)
+        plug_h = MULTIBOARD_DEPTH_STD + 0.3
+        flange_h = 2.4
+        if kind == "1way":
+            pts = [(0.0, 0.0)]
+        elif kind == "4way":
+            pts = [(0.0, 0.0), (MULTIBOARD_PITCH, 0.0), (0.0, MULTIBOARD_PITCH), (MULTIBOARD_PITCH, MULTIBOARD_PITCH)]
+        else:
+            pts = [(0.0, 0.0), (MULTIBOARD_PITCH, 0.0)]
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        mb.add_box(min(xs) - 8.5, min(ys) - 8.5, 0.0, max(xs) + 8.5, max(ys) + 8.5, flange_h)
+        for cx, cy in pts:
+            mb.add_prism(octagon_vertices(cx, cy, plug), flange_h, flange_h + plug_h, top_chamfer=anti_elephant_chamfer)
+        return mb
+
+    @staticmethod
+    def build_skadis_panel(
+        cols: int = 5,
+        rows: int = 8,
+        frame_border: bool = True,
+        excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
+    ) -> MeshBuilder:
+        """v2.1.0: Native IKEA SKADIS pegboard tile (40x20mm staggered pitch, 5x15mm slots, 5mm thick)."""
+        cols = max(1, min(16, int(cols)))
+        rows = max(1, min(20, int(rows)))
+        depth = SKADIS_DEPTH
+        excl = {(int(it[0]), int(it[1])) for it in (excluded_cells or []) if isinstance(it, (list, tuple)) and len(it) >= 2}
+        mb = MeshBuilder()
+        for r in range(rows):
+            x_off = (SKADIS_PITCH_X * 0.5) if (r % 2 == 1) else 0.0
+            for c in range(cols):
+                if (c, r) in excl:
+                    continue
+                cx = c * SKADIS_PITCH_X + x_off
+                cy = r * SKADIS_PITCH_Y
+                outer_r = rect_vertices(cx, cy, SKADIS_PITCH_X, SKADIS_PITCH_Y)
+                inner_s = rect_vertices(cx, cy, SKADIS_SLOT_W, SKADIS_SLOT_H)
+                mb.add_hollow_ring_prism(outer_r, inner_s, 0.0, depth)
+        if frame_border:
+            w_tot = cols * SKADIS_PITCH_X + SKADIS_PITCH_X * 0.5
+            h_tot = rows * SKADIS_PITCH_Y
+            x0, y0 = -SKADIS_PITCH_X * 0.5, -SKADIS_PITCH_Y * 0.5
+            bw = 4.0
+            mb.add_box(x0 - bw, y0 - bw, 0.0, x0 + w_tot + bw, y0, depth)
+            mb.add_box(x0 - bw, y0 + h_tot, 0.0, x0 + w_tot + bw, y0 + h_tot + bw, depth)
+            mb.add_box(x0 - bw, y0, 0.0, x0, y0 + h_tot, depth)
+            mb.add_box(x0 + w_tot, y0, 0.0, x0 + w_tot + bw, y0 + h_tot, depth)
+        return mb
+
+    @staticmethod
+    def build_skadis_connector(kind: str = "2way") -> MeshBuilder:
+        """v2.1.0: Native IKEA SKADIS dual-hook wall clip / tile joiner."""
+        mb = MeshBuilder()
+        span = 1 if kind == "1way" else 2
+        w = span * SKADIS_PITCH_X + 12.0
+        mb.add_box(-6.0, -7.0, 0.0, w - 6.0, 7.0, 3.2)
+        for i in range(span):
+            cx = i * SKADIS_PITCH_X
+            mb.add_box(cx - 2.3, -2.3, 3.2, cx + 2.3, 2.3, 8.6)
+            mb.add_box(cx - 2.3, -7.5, 8.6, cx + 2.3, 2.3, 11.4)
+        return mb
+
+    @staticmethod
+    def build_wall_labels_3mf(
+        wall_system: str = "hsw",
+        texts: Sequence[str] = ("PLIERS", "WRENCHES", "DRILLS", "M3"),
+        icon_name: str = "wrench",
+        base_color: str = "#111827",
+        text_color: str = "#FACC15",
+        clearance_mm: float = 0.12,
+        anti_elephant_chamfer: float = 0.4,
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """
+        v2.1.0: Multicolor .3MF Wall Labels & Batch Plate (AMS / ACE Pro)
+        for HSW (Hex Cap), openGrid (28mm Snap), Multiboard (25mm Octa Snap), or SKADIS (Slot Plate).
+        """
+        clean = [str(t).strip() for t in (texts or []) if str(t).strip()][:18]
+        if not clean:
+            clean = ["TOOLS"]
+        cols = min(3, max(1, len(clean)))
+        lw = 44.0 if wall_system == "skadis" else 38.0
+        lh = 18.0 if wall_system == "skadis" else 16.0
+        gap = 6.0
+        face_h = 2.0
+        ink_h = 0.6
+
+        mb_base = MeshBuilder()
+        mb_ink = MeshBuilder()
+
+        for idx, txt in enumerate(clean):
+            r = idx // cols
+            c = idx % cols
+            cx = c * (lw + gap)
+            cy = r * (lh + gap)
+
+            # Rear mounting plug (z < 0 shifted cleanly, so place plug on top OR face-down? Print face-up: plug at bottom z=0..plug_h? Wait: face-up with plug on back needs supports -> instead print faceplate flat at z=0..2.0 and snap clip integrated cleanly!)
+            # Print faceplate flat on bed (z=0..face_h) with raised multicolor text/icon (z=face_h..face_h+ink_h)
+            # AND side/snap retention tabs OR hex boss on back (Wait: for zero-support printing, hex cap has solid hex base z=0..2.0 + text z=2.0..2.6!)
+            if wall_system == "hsw":
+                # Hexagonal HSW snap-in badge (28mm hex faceplate + 19.8mm rear fit ring)
+                mb_base.add_prism(hex_vertices(cx, cy, 26.0, True), 0.0, face_h)
+                mb_base.add_prism(hex_vertices(cx, cy, max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm), True), face_h, face_h + 0.0)
+                text_w = 20.0
+                text_h = 6.2
+            elif wall_system == "multiboard":
+                mb_base.add_prism(octagon_vertices(cx, cy, 26.0), 0.0, face_h)
+                text_w = 20.0
+                text_h = 6.2
+            else:
+                mb_base.add_box(cx - lw * 0.5, cy - lh * 0.5, 0.0, cx + lw * 0.5, cy + lh * 0.5, face_h)
+                text_w = lw - 6.0
+                text_h = lh * 0.48
+
+            has_icon = str(icon_name or "").lower() in _LBL_ICONS
+            if has_icon and wall_system not in ("hsw", "multiboard"):
+                ic_sz = lh * 0.58
+                _add_wall_label_icon(mb_ink, icon_name, cx - lw * 0.5 + 3.0 + ic_sz * 0.5, cy, ic_sz, face_h, face_h + ink_h)
+                _add_wall_label_text(mb_ink, txt, cx + ic_sz * 0.45, cy, text_w - ic_sz - 2.0, text_h, face_h, face_h + ink_h)
+            elif has_icon:
+                _add_wall_label_icon(mb_ink, icon_name, cx, cy + 4.4, 7.2, face_h, face_h + ink_h)
+                _add_wall_label_text(mb_ink, txt, cx, cy - 4.2, text_w, 5.2, face_h, face_h + ink_h)
+            else:
+                _add_wall_label_text(mb_ink, txt, cx, cy, text_w, text_h, face_h, face_h + ink_h)
+
+        raw = export_multicolor_wall_3mf_bytes([
+            (f"{wall_system}_Labels_Base_{len(clean)}x", mb_base, base_color),
+            (f"{wall_system}_Labels_Text", mb_ink, text_color),
+        ])
+        m1, m2 = mb_base.metrics(), mb_ink.metrics()
+        return raw, {
+            "count": len(clean),
+            "wall_system": wall_system,
+            "triangles": m1["triangles"] + m2["triangles"],
+            "bytes": len(raw),
+            "multicolor": True,
+        }
+
+    @staticmethod
     def build_wall_kit_3mf(
         wall_w_mm: float,
         wall_h_mm: float,
@@ -663,7 +1070,7 @@ class HSWGeometryEngine:
             work = shifted
             w_x, w_y = sx, sy
 
-        plug_h = (OPENGRID_DEPTH_STD if wall_system == "opengrid" else HSW_DEPTH_STD) + 0.4
+        plug_h = (OPENGRID_DEPTH_STD if wall_system == "opengrid" else (MULTIBOARD_DEPTH_STD if wall_system == "multiboard" else (SKADIS_DEPTH + 1.0 if wall_system == "skadis" else HSW_DEPTH_STD))) + 0.4
         plate_h = 3.0
         z_lift = plug_h + plate_h
 
@@ -680,7 +1087,7 @@ class HSWGeometryEngine:
         mb.add_box(0.0, max(0.0, cy_pad - pad_h * 0.5), plug_h, pad_w, min(w_y, cy_pad + pad_h * 0.5), z_lift)
 
         # Auto-compute pitch-aligned plugs across X width
-        step_x = OPENGRID_PITCH if wall_system == "opengrid" else (HSW_PITCH_X * 2.0)
+        step_x = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else (SKADIS_PITCH_X if wall_system == "skadis" else (HSW_PITCH_X * 2.0)))
         n_plugs = max(1, int((pad_w - 20.0) // step_x) + 1)
         start_x = 0.5 * (pad_w - (n_plugs - 1) * step_x)
         for i in range(n_plugs):
@@ -1432,10 +1839,12 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
   </div>
 </div>
 
-<!-- GLOBAL WALL SYSTEM SWITCHER (v2.0.0: HSW + openGrid) -->
-<div class="sys-bar">
-  <button type="button" class="sys-pill active" id="sysHsw" data-sys="hsw">🐝 HSW (23.6 mm)</button>
-  <button type="button" class="sys-pill" id="sysOg" data-sys="opengrid">🔲 openGrid (28.0 mm)</button>
+<!-- GLOBAL WALL SYSTEM SWITCHER (v2.1.0: HSW + openGrid + Multiboard + SKADIS) -->
+<div class="sys-bar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
+  <button type="button" class="sys-pill active" id="sysHsw" data-sys="hsw">🐝 HSW (23.6mm)</button>
+  <button type="button" class="sys-pill" id="sysOg" data-sys="opengrid">🔲 openGrid (28mm)</button>
+  <button type="button" class="sys-pill" id="sysMb" data-sys="multiboard">⬡ Multiboard (25mm)</button>
+  <button type="button" class="sys-pill" id="sysSk" data-sys="skadis">📋 SKÅDIS (40mm)</button>
 </div>
 
 <div class="tabs">
@@ -1443,6 +1852,7 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
   <button type="button" class="tab-btn" data-tab="connectors" id="tConn">🔗 Conectores</button>
   <button type="button" class="tab-btn" data-tab="accessories" id="tAcc">🪝 Acessórios</button>
   <button type="button" class="tab-btn" data-tab="convert" id="tConv">🔄 STL→HSW</button>
+  <button type="button" class="tab-btn" data-tab="labels" id="tLbl">🏷️ .3MF Labels</button>
   <button type="button" class="tab-btn" data-tab="calibrate" id="tCal">📏 Calibração</button>
 </div>
 
@@ -1583,6 +1993,26 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 </div>
 
 <!-- TAB 5: TOLERANCE CALIBRATION & TOOLS -->
+<div id="tab-labels" class="pane">
+  <div class="box">
+    <div class="box-title">🏷️ Multicolor .3MF Wall Labels (AMS / ACE Pro)</div>
+    <label>Labels (comma-separated for Batch Plate)</label>
+    <input type="text" id="wlTexts" value="PLIERS, WRENCHES, DRILLS, M3, M4, HEX KEYS" style="margin-bottom:6px;">
+    <div class="grid-3">
+      <div><label>Workshop Icon</label>
+        <select id="wlIcon">
+          <option value="wrench">Wrench</option><option value="screw">Screw</option><option value="drill">Drill</option>
+          <option value="hex">Hex</option><option value="bolt">Bolt</option><option value="sd">SD</option>
+          <option value="usb">USB</option><option value="scissors">Cutters</option><option value="none">None</option>
+        </select>
+      </div>
+      <div><label>Base Color</label><input type="color" id="wlBaseCol" value="#111827" style="height:28px;padding:1px;"></div>
+      <div><label>Text Color</label><input type="color" id="wlTxtCol" value="#facc15" style="height:28px;padding:1px;"></div>
+    </div>
+    <button type="button" class="btn-main" id="btnGenWallLabels" style="margin-top:8px;">🏷️ Export Multicolor .3MF Labels (Batch)</button>
+  </div>
+</div>
+
 <div id="tab-calibrate" class="pane">
   <div class="box">
     <div class="box-title" id="bCalTitle">Régua de Calibração de Folga &amp; Sacador de Inserts</div>
@@ -1679,9 +2109,11 @@ function applyLang(code) {
 }
 
 function setWallSystem(sys) {
-  wallSystem = (sys === "opengrid") ? "opengrid" : "hsw";
+  wallSystem = (["hsw", "opengrid", "multiboard", "skadis"].includes(sys)) ? sys : "hsw";
   document.getElementById("sysHsw").classList.toggle("active", wallSystem === "hsw");
   document.getElementById("sysOg").classList.toggle("active", wallSystem === "opengrid");
+  document.getElementById("sysMb").classList.toggle("active", wallSystem === "multiboard");
+  document.getElementById("sysSk").classList.toggle("active", wallSystem === "skadis");
   excludedSet.clear();
   drawPreview();
   recalcAutoSplit();
@@ -1689,6 +2121,21 @@ function setWallSystem(sys) {
 
 document.getElementById("sysHsw").addEventListener("click", () => setWallSystem("hsw"));
 document.getElementById("sysOg").addEventListener("click", () => setWallSystem("opengrid"));
+document.getElementById("sysMb").addEventListener("click", () => setWallSystem("multiboard"));
+document.getElementById("sysSk").addEventListener("click", () => setWallSystem("skadis"));
+document.getElementById("btnGenWallLabels").addEventListener("click", () => {
+  const raw = document.getElementById("wlTexts").value || "TOOLS";
+  const texts = raw.split(",").map(s => s.trim()).filter(Boolean);
+  showStatus("Building 2-color .3MF wall labels...");
+  postHost({
+    type: "generate_labels_3mf",
+    wall_system: wallSystem,
+    texts: texts,
+    icon_name: document.getElementById("wlIcon").value,
+    base_color: document.getElementById("wlBaseCol").value,
+    text_color: document.getElementById("wlTxtCol").value,
+  });
+});
 document.getElementById("uiLangSel").addEventListener("change", e => {
   applyLang(e.target.value);
   postHost({ type: "save_config", ui_language: e.target.value });
@@ -2164,6 +2611,30 @@ class HSWStudioController:
                     "object_count": meta["object_count"],
                     "file_b64": base64.b64encode(raw_3mf).decode("ascii") if (not loaded and len(raw_3mf) < 8 * 1024 * 1024) else "",
                 })
+            elif msg_type == "generate_labels_3mf":
+                ws = str(data.get("wall_system", "hsw"))
+                raw_3mf, meta = HSWGeometryEngine.build_wall_labels_3mf(
+                    wall_system=ws,
+                    texts=data.get("texts") or ["PLIERS", "WRENCHES", "M3"],
+                    icon_name=str(data.get("icon_name", "wrench")),
+                    base_color=str(data.get("base_color", "#111827")),
+                    text_color=str(data.get("text_color", "#FACC15")),
+                    clearance_mm=float(data.get("clearance_mm", 0.12)),
+                    anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
+                )
+                fname = f"{ws}_wall_labels_{meta['count']}x.3mf"
+                out_path = os.path.join(HSWConfigStore.get_storage_dir(), fname)
+                with open(out_path, "wb") as f:
+                    f.write(raw_3mf)
+                loaded, _ = try_load_stl_into_orca_plate(out_path)
+                post_fn({
+                    "type": "file_ready",
+                    "filename": fname,
+                    "file_path": out_path,
+                    "loaded_on_plate": loaded,
+                    "object_count": meta["count"],
+                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if (not loaded and len(raw_3mf) < 8 * 1024 * 1024) else "",
+                })
             elif msg_type == "convert_plate_object":
                 ws = str(data.get("wall_system", "hsw"))
                 obj_name, tris = extract_plate_object_triangles(int(data.get("obj_index", 0)))
@@ -2206,6 +2677,10 @@ class HSWStudioController:
                     kind = str(data.get("kind", "2way"))
                     if ws == "opengrid" and kind in ("1way", "2way", "4way"):
                         mb = HSWGeometryEngine.build_opengrid_connector(kind, clr, chf)
+                    elif ws == "multiboard" and kind in ("1way", "2way", "4way"):
+                        mb = HSWGeometryEngine.build_multiboard_connector(kind, clr, chf)
+                    elif ws == "skadis" and kind in ("1way", "2way", "4way"):
+                        mb = HSWGeometryEngine.build_skadis_connector(kind)
                     elif kind == "clip_hex":
                         mb = HSWGeometryEngine.build_spring_clip_kyz("hex", clr, chf)
                     elif kind == "clip_rect":
