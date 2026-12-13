@@ -1,17 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy"]
+# dependencies = ["numpy", "rectpack"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Honeycomb Storage Wall (HSW) Studio"
-# description = "100% offline parametric Honeycomb Storage Wall (HSW) & openGrid (28mm) studio for OrcaSlicer 2.5+. Generates watertight binary STLs & multi-object .3MF wall kits with live printer-bed Auto-Split, interactive 2D obstacle cutouts, Convert Any Plate Model to HSW Accessory, 1-click tolerance calibration strip, KYZ V2 spring clips, magnetic hex bit holders, snap-in cable organizers, Gridfinity-on-HSW shelves, and IKEA SKADIS adapters."
+# description = "100% offline 4-system wall storage studio for OrcaSlicer 2.5+ (numpy + rectpack): HSW (23.6mm), openGrid (28mm), Multiboard (25mm) & IKEA SKADIS (40mm) with Auto-Split .3MF kits, rectpack plate nesting, STL-to-Wall conversion, multicolor .3MF labels, hooks, shelves & calibration strip."
 # author = "sevenlabs3d"
-# version = "2.1.0"
+# version = "2.2.0"
 # ///
 """
-Orca HSW Studio — v2.0.0 (by sevenlabs3d)
+Orca HSW Studio — v2.2.0 (by sevenlabs3d)
 
-100% Offline Parametric Wall Storage Studio (HSW 23.6mm + openGrid 28mm) for OrcaSlicer 2.5+.
-Pure Python + NumPy watertight STL & multi-object 3MF engine (zero OpenSCAD, zero network calls).
+100% Offline 4-System Wall Storage Studio (HSW 23.6mm + openGrid 28mm + Multiboard 25mm + IKEA SKADIS 40mm)
+for OrcaSlicer 2.5+. Powered by NumPy + rectpack (watertight STL & multi-object/multicolor .3MF, strictly Low risk).
 """
 import base64
 import io
@@ -35,7 +35,12 @@ try:
 except ImportError:
     np = None
 
-PLUGIN_VERSION = "2.1.0"
+try:
+    from rectpack import newPacker as _rp_new_packer  # type: ignore
+except ImportError:
+    _rp_new_packer = None  # type: ignore
+
+PLUGIN_VERSION = "2.2.0"
 PLUGIN_NAME = "Orca Honeycomb Storage Wall (HSW) Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -229,6 +234,23 @@ class MeshBuilder:
         if not self._chunks:
             return np.zeros((0, 3, 3), dtype=np.float32)
         return np.concatenate(self._chunks, axis=0)
+
+    def count_open_edges(self) -> int:
+        arr = self.build_array()
+        if len(arr) == 0:
+            return 0
+        edge_counts: Dict[Tuple[Tuple[int, int, int], Tuple[int, int, int]], int] = {}
+        for tri in arr:
+            pts = [
+                (int(round(float(tri[i][0]) * 1000)), int(round(float(tri[i][1]) * 1000)), int(round(float(tri[i][2]) * 1000)))
+                for i in range(3)
+            ]
+            for a, b in ((pts[0], pts[1]), (pts[1], pts[2]), (pts[2], pts[0])):
+                if a == b:
+                    continue
+                key = (a, b) if a < b else (b, a)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
+        return sum(1 for c in edge_counts.values() if c % 2 != 0)
 
     def metrics(self) -> Dict[str, Any]:
         tris = self.build_array()
@@ -994,6 +1016,61 @@ class HSWGeometryEngine:
         }
 
     @staticmethod
+    def _build_native_connector(wall_system: str, kind: str, clearance_mm: float, anti_elephant_chamfer: float) -> MeshBuilder:
+        if wall_system == "opengrid":
+            return HSWGeometryEngine.build_opengrid_connector(kind, clearance_mm, anti_elephant_chamfer)
+        if wall_system == "multiboard":
+            return HSWGeometryEngine.build_multiboard_connector(kind, clearance_mm, anti_elephant_chamfer)
+        if wall_system == "skadis":
+            return HSWGeometryEngine.build_skadis_connector(kind)
+        return HSWGeometryEngine.build_connector(kind, clearance_mm, 4.0, anti_elephant_chamfer)
+
+    @staticmethod
+    def _nest_wall_kit_items(
+        items: List[Tuple[str, MeshBuilder, float, float]],
+        bed_w_mm: float,
+        bed_h_mm: float,
+        margin_mm: float = 8.0,
+    ) -> Tuple[List[Tuple[str, MeshBuilder, Tuple[float, float, float]]], int, str]:
+        bw = max(120.0, float(bed_w_mm))
+        bh = max(120.0, float(bed_h_mm))
+        if _rp_new_packer is not None and items:
+            try:
+                packer = _rp_new_packer(rotation=False)
+                for idx, (_, _, sx, sy) in enumerate(items):
+                    packer.add_rect(max(1, int(math.ceil(sx + margin_mm))), max(1, int(math.ceil(sy + margin_mm))), rid=idx)
+                for _ in range(max(4, len(items))):
+                    packer.add_bin(int(bw), int(bh))
+                packer.pack()
+                placed: Dict[int, Tuple[int, float, float]] = {}
+                max_bin = 0
+                for b_idx, x, y, _w, _h, rid in packer.rect_list():
+                    placed[int(rid)] = (int(b_idx), float(x), float(y))
+                    if b_idx > max_bin:
+                        max_bin = b_idx
+                if len(placed) == len(items):
+                    out: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
+                    bed_stride = bw + 28.0
+                    for idx, (name, mb, _, _) in enumerate(items):
+                        b_idx, px, py = placed[idx]
+                        out.append((name, mb, (b_idx * bed_stride + px, py, 0.0)))
+                    return out, max_bin + 1, "rectpack"
+            except Exception:
+                pass
+        # Deterministic shelf-packing fallback
+        out_fb: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
+        cx, cy, row_h = 0.0, 0.0, 0.0
+        for name, mb, sx, sy in items:
+            if cx > 0.0 and cx + sx > bw:
+                cx = 0.0
+                cy += row_h + margin_mm
+                row_h = 0.0
+            out_fb.append((name, mb, (cx, cy, 0.0)))
+            cx += sx + margin_mm
+            row_h = max(row_h, sy)
+        return out_fb, max(1, int(math.ceil((cy + row_h) / bh))), "shelf"
+
+    @staticmethod
     def build_wall_kit_3mf(
         wall_w_mm: float,
         wall_h_mm: float,
@@ -1005,29 +1082,25 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """v2.0.0: Export complete multi-object .3MF project containing all Auto-Split panels + connectors."""
+        """v2.2.0: Export complete multi-object .3MF project with native connectors & rectpack multi-bed nesting."""
         plan = HSWGeometryEngine.plan_wall_auto_split(wall_w_mm, wall_h_mm, bed_w_mm, bed_h_mm, economy_mode, wall_system)
-        named_meshes: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
-        cursor_x = 0.0
+        raw_items: List[Tuple[str, MeshBuilder, float, float]] = []
         for t in plan["tiles"]:
             mb = HSWGeometryEngine.build_panel(t["cols"], t["rows"], economy_mode, frame_border, True, None, wall_system)
             m = mb.metrics()
-            named_meshes.append((f"{wall_system}_panel_{t['tile_id']}_{t['cols']}x{t['rows']}", mb, (cursor_x, 0.0, 0.0)))
-            cursor_x += m["size_x"] + 18.0
-        # Add representative connectors (2-way & 4-way) spaced neatly in row 2
-        c2 = HSWGeometryEngine.build_opengrid_connector("2way", clearance_mm, anti_elephant_chamfer) if wall_system == "opengrid" else HSWGeometryEngine.build_connector("2way", clearance_mm, 4.0, anti_elephant_chamfer)
-        c4 = HSWGeometryEngine.build_opengrid_connector("4way", clearance_mm, anti_elephant_chamfer) if wall_system == "opengrid" else HSWGeometryEngine.build_connector("4way", clearance_mm, 4.0, anti_elephant_chamfer)
+            raw_items.append((f"{wall_system}_panel_{t['tile_id']}_{t['cols']}x{t['rows']}", mb, m["size_x"], m["size_y"]))
+        c2 = HSWGeometryEngine._build_native_connector(wall_system, "2way", clearance_mm, anti_elephant_chamfer)
+        c4 = HSWGeometryEngine._build_native_connector(wall_system, "4way", clearance_mm, anti_elephant_chamfer)
+        m2, m4 = c2.metrics(), c4.metrics()
         n_c2 = min(16, max(1, plan["bom"]["connectors_2way"]))
         n_c4 = min(8, plan["bom"]["connectors_4way"])
-        cx = 0.0
         for i in range(n_c2):
-            named_meshes.append((f"{wall_system}_conn2way_{i+1}", c2, (cx, -75.0, 0.0)))
-            cx += 34.0
+            raw_items.append((f"{wall_system}_conn2way_{i+1}", c2, m2["size_x"], m2["size_y"]))
         for j in range(n_c4):
-            named_meshes.append((f"{wall_system}_conn4way_{j+1}", c4, (cx, -75.0, 0.0)))
-            cx += 54.0
+            raw_items.append((f"{wall_system}_conn4way_{j+1}", c4, m4["size_x"], m4["size_y"]))
+        named_meshes, beds_used, packer_engine = HSWGeometryEngine._nest_wall_kit_items(raw_items, bed_w_mm, bed_h_mm)
         data_3mf = export_multi_object_3mf_bytes(named_meshes)
-        return data_3mf, {"object_count": len(named_meshes), "plan": plan, "bytes": len(data_3mf)}
+        return data_3mf, {"object_count": len(named_meshes), "plan": plan, "bytes": len(data_3mf), "beds_used": beds_used, "packer": packer_engine}
 
     @staticmethod
     def convert_mesh_to_wall_accessory(
@@ -1620,15 +1693,15 @@ select, input[type="number"] { width: 100%; padding: 6px 8px; border: 1px solid 
 <div class="card">
   <label id="cLblLang">🌐 Language / Idioma:</label>
   <select id="cfgLang">
-    <option value="auto">🌐 Auto (OrcaSlicer Language)</option>
-    <option value="pt_BR">🇧🇷 Português (Brasil)</option>
-    <option value="en">🇺🇸 English</option>
-    <option value="es">🇪🇸 Español</option>
-    <option value="de">🇩🇪 Deutsch</option>
-    <option value="fr">🇫🇷 Français</option>
-    <option value="it">🇮🇹 Italiano</option>
-    <option value="zh_CN">🇨🇳 简体中文</option>
-    <option value="ja">🇯🇵 日本語</option>
+    <option value="auto">Auto (OrcaSlicer Language)</option>
+    <option value="pt_BR">Português (Brasil)</option>
+    <option value="en">English</option>
+    <option value="es">Español</option>
+    <option value="de">Deutsch</option>
+    <option value="fr">Français</option>
+    <option value="it">Italiano</option>
+    <option value="zh_CN">简体中文</option>
+    <option value="ja">日本語</option>
   </select>
   <label id="cLblSys">🧱 Default Wall System:</label>
   <select id="cfgSys">
@@ -1637,8 +1710,8 @@ select, input[type="number"] { width: 100%; padding: 6px 8px; border: 1px solid 
   </select>
   <label id="cLblMode">🖥️ Plugin Display Mode:</label>
   <select id="cfgMode">
-    <option value="sidebar">📌 Auto-Open Side Dock Panel (Recommended)</option>
-    <option value="page">🗂️ Top Navigation Tab (HSW Studio)</option>
+    <option value="sidebar">Auto-Open Side Dock Panel (Recommended)</option>
+    <option value="page">Top Navigation Tab (HSW Studio)</option>
   </select>
 </div>
 <div class="card">
@@ -1785,7 +1858,11 @@ body.dark input[type="number"], body.dark select, body.dark .secondary-btn, body
   background: #1b1e24; color: #f1f5f9; border-color: #3b4252;
 }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 11px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; background: var(--bg); color: var(--fg); }
+body { margin: 0; padding: 11px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; background: var(--bg); color: var(--fg); color-scheme: dark; }
+.app-shell { width: 100%; max-width: 1120px; margin: 0 auto; }
+.recipe-bar { display: flex; gap: 5px; margin-bottom: 8px; overflow-x: auto; align-items: center; }
+.rec-btn { padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--card); color: var(--fg); font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.rec-btn:hover { border-color: var(--accent); color: var(--accent); }
 .hdr { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 8px; padding-bottom: 7px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 .hdr h2 { margin: 0; font-size: 14px; display: flex; align-items: center; gap: 5px; }
 .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 999px; background: var(--accent); color: var(--accent-fg); }
@@ -1821,25 +1898,35 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 </style>
 </head>
 <body>
+<div class="app-shell">
 <div class="hdr">
-  <h2><span>🧱 Orca HSW Studio</span><span class="badge">v__PLUGIN_VERSION__</span></h2>
+  <h2><span>Orca HSW Studio</span><span class="badge">v__PLUGIN_VERSION__</span></h2>
   <div style="display:flex; align-items:center; gap:5px;">
-    <span id="printerMeta" style="font-size:10px; color:var(--muted);">100% Offline</span>
-    <button type="button" id="btnSyncPrinter" class="lang-sel" style="cursor:pointer;" title="Sync printer & plate">🔄</button>
+    <span id="printerMeta" style="font-size:10px; color:var(--muted);">100% Offline · rectpack</span>
+    <button type="button" id="btnSaveLocal" class="lang-sel" style="cursor:pointer;" title="Save preset locally">Save</button>
+    <button type="button" id="btnLoadLocal" class="lang-sel" style="cursor:pointer;" title="Load saved preset">Load</button>
+    <button type="button" id="btnSyncPrinter" class="lang-sel" style="cursor:pointer;" title="Sync printer & plate">Sync</button>
     <select id="uiLangSel" class="lang-sel" title="Language / Idioma">
-      <option value="pt_BR">🇧🇷 PT</option>
-      <option value="en">🇺🇸 EN</option>
-      <option value="es">🇪🇸 ES</option>
-      <option value="de">🇩🇪 DE</option>
-      <option value="fr">🇫🇷 FR</option>
-      <option value="it">🇮🇹 IT</option>
-      <option value="zh_CN">🇨🇳 中文</option>
-      <option value="ja">🇯🇵 日本語</option>
+      <option value="pt_BR">PT</option>
+      <option value="en">EN</option>
+      <option value="es">ES</option>
+      <option value="de">DE</option>
+      <option value="fr">FR</option>
+      <option value="it">IT</option>
+      <option value="zh_CN">中文</option>
+      <option value="ja">日本語</option>
     </select>
   </div>
 </div>
 
-<!-- GLOBAL WALL SYSTEM SWITCHER (v2.1.0: HSW + openGrid + Multiboard + SKADIS) -->
+<div class="recipe-bar">
+  <span style="font-size:10px;font-weight:700;color:var(--muted);white-space:nowrap;">1-Click Kits:</span>
+  <button type="button" class="rec-btn" data-rec="hsw_desk">HSW 220×220 Desk</button>
+  <button type="button" class="rec-btn" data-rec="og_grid">openGrid 28mm Wall</button>
+  <button type="button" class="rec-btn" data-rec="mb_shop">Multiboard 25mm Shop</button>
+  <button type="button" class="rec-btn" data-rec="sk_peg">IKEA SKÅDIS 40mm</button>
+</div>
+<!-- GLOBAL WALL SYSTEM SWITCHER (v2.2.0: HSW + openGrid + Multiboard + SKADIS) -->
 <div class="sys-bar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
   <button type="button" class="sys-pill active" id="sysHsw" data-sys="hsw">🐝 HSW (23.6mm)</button>
   <button type="button" class="sys-pill" id="sysOg" data-sys="opengrid">🔲 openGrid (28mm)</button>
@@ -1945,8 +2032,8 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
           <option value="hook_single">Gancho Simples (Multi-Hex)</option>
           <option value="hook_double">Gancho Duplo (Multi-Hex)</option>
           <option value="tool_holder">Porta-Ferramentas / Alicates</option>
-          <option value="mag_bits">🧲 Porta-Bits Sextavados + Ímãs Neodímio (v2.0)</option>
-          <option value="cable_clip">🔌 Organizador Passa-Cabos Snap-In (v2.0)</option>
+          <option value="mag_bits">Porta-Bits Sextavados + Ímãs Neodímio</option>
+          <option value="cable_clip">Organizador Passa-Cabos Snap-In</option>
           <option value="mini_shelf">Mini Prateleira + Etiqueta 45°</option>
           <option value="gridfinity_shelf">Prateleira Gridfinity-on-HSW (42mm)</option>
           <option value="skadis_adapter">Adaptador HSW ↔ IKEA SKÅDIS (40mm)</option>
@@ -2030,6 +2117,7 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 </div>
 
 <div id="statusBox" class="status"></div>
+</div>
 
 <script>
 const INIT_STATE = __INITIAL_STATE_JSON__;
@@ -2200,31 +2288,64 @@ function recalcAutoSplit() {
   });
 }
 
+function syncHexCanvas() {
+  const cv = document.getElementById("hexCanvas");
+  if (!cv) return { W: 520, H: 215 };
+  const rect = cv.getBoundingClientRect();
+  const cssW = Math.max(260, Math.round(rect.width || 520));
+  const cssH = Math.max(160, Math.min(220, Math.round(rect.height || 215)));
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  if (cv.width !== Math.round(cssW * dpr) || cv.height !== Math.round(cssH * dpr)) {
+    cv.width = Math.round(cssW * dpr);
+    cv.height = Math.round(cssH * dpr);
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { W: cssW, H: cssH };
+}
+
 function drawPreview() {
   const cv = document.getElementById("hexCanvas");
   const ctx = cv.getContext("2d");
+  const { W, H } = syncHexCanvas();
   const cols = Math.max(1, Math.min(24, Number(document.getElementById("pCols").value) || 7));
   const rows = Math.max(1, Math.min(24, Number(document.getElementById("pRows").value) || 6));
-  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.clearRect(0, 0, W, H);
   drawnCells = [];
 
-  if (wallSystem === "opengrid") {
-    const pitch = 28.0;
+  if (wallSystem === "opengrid" || wallSystem === "multiboard" || wallSystem === "skadis") {
+    const pitch = wallSystem === "opengrid" ? 28.0 : (wallSystem === "multiboard" ? 25.0 : 40.0);
     const totalW = cols * pitch + 10, totalH = rows * pitch + 10;
-    const scale = Math.min((cv.width - 20) / totalW, (cv.height - 20) / totalH);
-    const offX = (cv.width - cols * pitch * scale) * 0.5;
-    const offY = (cv.height - rows * pitch * scale) * 0.5;
+    const scale = Math.min((W - 20) / totalW, (H - 20) / totalH);
+    const offX = (W - cols * pitch * scale) * 0.5;
+    const offY = (H - rows * pitch * scale) * 0.5;
     for (let c = 0; c < cols; c++) {
       for (let r = 0; r < rows; r++) {
         const x = offX + c * pitch * scale, y = offY + r * pitch * scale, s = pitch * scale;
+        const cx = x + s * 0.5, cy = y + s * 0.5;
         const key = c + "," + r;
         const isExcl = excludedSet.has(key);
-        drawnCells.push({ cx: x + s * 0.5, cy: y + s * 0.5, rad: s * 0.5, key });
-        ctx.fillStyle = isExcl ? "rgba(148,163,184,0.18)" : "rgba(15,118,110,0.18)";
-        ctx.strokeStyle = isExcl ? "#94a3b8" : "#0f766e";
+        drawnCells.push({ cx, cy, rad: s * 0.5, key });
+        ctx.fillStyle = isExcl ? "rgba(148,163,184,0.18)" : (wallSystem === "skadis" ? "rgba(56,189,248,0.18)" : "rgba(15,118,110,0.18)");
+        ctx.strokeStyle = isExcl ? "#94a3b8" : (wallSystem === "skadis" ? "#38bdf8" : "#0f766e");
         ctx.lineWidth = 1.4;
-        ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
-        ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+        if (wallSystem === "multiboard") {
+          const rad = s * 0.44;
+          ctx.beginPath();
+          for (let i = 0; i < 8; i++) {
+            const ang = (i * 45 + 22.5) * Math.PI / 180;
+            const px = cx + rad * Math.cos(ang), py = cy + rad * Math.sin(ang);
+            if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+          }
+          ctx.closePath(); ctx.fill(); ctx.stroke();
+        } else if (wallSystem === "skadis") {
+          const sw = Math.max(3, s * 0.22), sh = Math.max(8, s * 0.62);
+          ctx.fillRect(cx - sw * 0.5, cy - sh * 0.5, sw, sh);
+          ctx.strokeRect(cx - sw * 0.5, cy - sh * 0.5, sw, sh);
+        } else {
+          ctx.fillRect(x + 1, y + 1, s - 2, s - 2);
+          ctx.strokeRect(x + 1, y + 1, s - 2, s - 2);
+        }
       }
     }
     return;
@@ -2233,9 +2354,9 @@ function drawPreview() {
   const pitchY = 23.6, pitchX = pitchY * Math.sqrt(3) / 2, rOut = 13.6;
   const totalW = (cols - 1) * pitchX + 2 * rOut + 12;
   const totalH = rows * pitchY + pitchY * 0.5 + 12;
-  const scale = Math.min((cv.width - 20) / totalW, (cv.height - 20) / totalH);
-  const offX = (cv.width - totalW * scale) * 0.5 + (rOut + 6) * scale;
-  const offY = (cv.height - totalH * scale) * 0.5 + (pitchY * 0.6 + 6) * scale;
+  const scale = Math.min((W - 20) / totalW, (H - 20) / totalH);
+  const offX = (W - totalW * scale) * 0.5 + (rOut + 6) * scale;
+  const offY = (H - totalH * scale) * 0.5 + (pitchY * 0.6 + 6) * scale;
   for (let c = 0; c < cols; c++) {
     for (let r = 0; r < rows; r++) {
       const cx = offX + c * pitchX * scale;
@@ -2258,10 +2379,60 @@ function drawPreview() {
   }
 }
 
+window.addEventListener("resize", drawPreview);
+if (typeof ResizeObserver !== "undefined") {
+  const _hcv = document.getElementById("hexCanvas");
+  if (_hcv) new ResizeObserver(() => drawPreview()).observe(_hcv);
+}
+
+document.querySelectorAll(".rec-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    const r = btn.getAttribute("data-rec");
+    const map = {
+      hsw_desk: { sys: "hsw", cols: 7, rows: 6 },
+      og_grid: { sys: "opengrid", cols: 7, rows: 7 },
+      mb_shop: { sys: "multiboard", cols: 8, rows: 8 },
+      sk_peg: { sys: "skadis", cols: 5, rows: 5 },
+    };
+    const cfg = map[r];
+    if (!cfg) return;
+    document.getElementById("pCols").value = cfg.cols;
+    document.getElementById("pRows").value = cfg.rows;
+    setWallSystem(cfg.sys);
+    showStatus("Recipe applied: " + btn.textContent);
+  });
+});
+
+const HSW_STORE_KEY = "orca_hsw_studio_v22_preset";
+document.getElementById("btnSaveLocal").addEventListener("click", () => {
+  try {
+    const snap = {
+      wallSystem,
+      pCols: document.getElementById("pCols").value,
+      pRows: document.getElementById("pRows").value,
+      bedPreset: document.getElementById("bedPreset").value,
+    };
+    localStorage.setItem(HSW_STORE_KEY, JSON.stringify(snap));
+    showStatus("Wall preset saved locally.");
+  } catch (e) {}
+});
+document.getElementById("btnLoadLocal").addEventListener("click", () => {
+  try {
+    const raw = localStorage.getItem(HSW_STORE_KEY);
+    if (!raw) { showStatus("No saved preset found yet."); return; }
+    const snap = JSON.parse(raw);
+    if (snap.pCols) document.getElementById("pCols").value = snap.pCols;
+    if (snap.pRows) document.getElementById("pRows").value = snap.pRows;
+    if (snap.bedPreset) document.getElementById("bedPreset").value = snap.bedPreset;
+    setWallSystem(snap.wallSystem || "hsw");
+    showStatus("Saved wall preset restored.");
+  } catch (e) {}
+});
+
 document.getElementById("hexCanvas").addEventListener("click", ev => {
   const rect = ev.target.getBoundingClientRect();
-  const mx = (ev.clientX - rect.left) * (ev.target.width / rect.width);
-  const my = (ev.clientY - rect.top) * (ev.target.height / rect.height);
+  const mx = ev.clientX - rect.left;
+  const my = ev.clientY - rect.top;
   let best = null, bestD = 1e9;
   for (const h of drawnCells) {
     const d = Math.hypot(mx - h.cx, my - h.cy);
@@ -2755,6 +2926,8 @@ class OrcaHSWPageCapability(_PagesBase):
     def get_ui(self) -> str:
         HSWStudioController._active_page_cap = self
         return HSWStudioController.render_html(self)
+    def get_html(self) -> str:
+        return self.get_ui()
     def on_lifecycle_event(self, event: Any, ctx: Any = None) -> None:
         HSWStudioController.push_host_bed_update()
     def on_message(self, payload: Any) -> None:
@@ -2809,7 +2982,7 @@ def _run_self_test() -> None:
     import xml.etree.ElementTree as ET
     t0 = time.perf_counter()
     print(f"=== Validation: {PLUGIN_NAME} v{PLUGIN_VERSION} (by {PLUGIN_AUTHOR}) ===")
-    for ws in ("hsw", "opengrid"):
+    for ws in ("hsw", "opengrid", "multiboard", "skadis"):
         plan = HSWGeometryEngine.plan_wall_auto_split(600.0, 400.0, 256.0, 256.0, False, ws)
         assert plan["tile_count"] >= 4 and all(t["fits_bed"] for t in plan["tiles"])
         print(f"1. Auto-Split [{ws}] 600x400mm OK: {plan['tiles_x']}x{plan['tiles_y']} tiles")
@@ -2832,12 +3005,17 @@ def _run_self_test() -> None:
         ("Double Hook 2-Hex", HSWGeometryEngine.build_hook(True, 40.0, 7.0, "2h")),
         ("Gridfinity-on-HSW 2x1", HSWGeometryEngine.build_gridfinity_shelf(2, 1)),
         ("HSW <-> IKEA SKADIS", HSWGeometryEngine.build_skadis_adapter(2)),
+        ("Multiboard Panel 5x5", HSWGeometryEngine.build_panel(5, 5, False, True, False, None, "multiboard")),
+        ("Multiboard Conn 4-Way", HSWGeometryEngine.build_multiboard_connector("4way", 0.12)),
+        ("IKEA SKADIS Panel 4x4", HSWGeometryEngine.build_panel(4, 4, False, True, False, None, "skadis")),
+        ("IKEA SKADIS Conn 2-Way", HSWGeometryEngine.build_skadis_connector("2way")),
     ]
     for label, mb in generators:
         stl = mb.to_binary_stl_bytes(label)
         m = mb.metrics()
-        assert len(stl) == 84 + 50 * m["triangles"] and m["triangles"] > 0 and m["volume_cm3"] > 0.05
-        print(f"   [STL OK] {label:30s} | {m['size_x']:5.1f}x{m['size_y']:5.1f}x{m['size_z']:4.1f} mm | {m['triangles']:4d} tris")
+        oe = mb.count_open_edges()
+        assert len(stl) == 84 + 50 * m["triangles"] and m["triangles"] > 0 and m["volume_cm3"] > 0.05 and oe == 0, f"{label} failed: oe={oe}"
+        print(f"   [STL OK] {label:30s} | {m['size_x']:5.1f}x{m['size_y']:5.1f}x{m['size_z']:4.1f} mm | {m['triangles']:4d} tris | {oe} open")
 
     # Validate multi-object .3MF export
     raw_3mf, meta_3mf = HSWGeometryEngine.build_wall_kit_3mf(500.0, 350.0, 256.0, 256.0, False, False, "hsw")
