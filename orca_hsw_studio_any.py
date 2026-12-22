@@ -5,10 +5,10 @@
 # name = "Orca Honeycomb Storage Wall (HSW) Studio"
 # description = "100% offline 4-system wall storage studio for OrcaSlicer 2.5+ (numpy + rectpack): HSW (23.6mm), openGrid (28mm), Multiboard (25mm) & IKEA SKADIS (40mm) with Auto-Split .3MF kits, rectpack plate nesting, STL-to-Wall conversion, multicolor .3MF labels, hooks, shelves & calibration strip."
 # author = "sevenlabs3d"
-# version = "2.2.0"
+# version = "2.3.0"
 # ///
 """
-Orca HSW Studio — v2.2.0 (by sevenlabs3d)
+Orca HSW Studio — v2.3.0 (by sevenlabs3d)
 
 100% Offline 4-System Wall Storage Studio (HSW 23.6mm + openGrid 28mm + Multiboard 25mm + IKEA SKADIS 40mm)
 for OrcaSlicer 2.5+. Powered by NumPy + rectpack (watertight STL & multi-object/multicolor .3MF, strictly Low risk).
@@ -22,6 +22,9 @@ import re
 import struct
 import tempfile
 import time
+import copy  # noqa: F401 (preload for audit-hook-free runtime)
+import encodings.cp437  # noqa: F401 (preload for audit-hook-free ZIP/3MF)
+import xml.etree.ElementTree  # noqa: F401 (preload for audit-hook-free XML)
 import zipfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -40,7 +43,7 @@ try:
 except ImportError:
     _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "2.2.0"
+PLUGIN_VERSION = "2.3.0"
 PLUGIN_NAME = "Orca Honeycomb Storage Wall (HSW) Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1082,7 +1085,7 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """v2.2.0: Export complete multi-object .3MF project with native connectors & rectpack multi-bed nesting."""
+        """v2.3.0: Export complete multi-object .3MF project with native connectors & rectpack multi-bed nesting."""
         plan = HSWGeometryEngine.plan_wall_auto_split(wall_w_mm, wall_h_mm, bed_w_mm, bed_h_mm, economy_mode, wall_system)
         raw_items: List[Tuple[str, MeshBuilder, float, float]] = []
         for t in plan["tiles"]:
@@ -1844,6 +1847,7 @@ PANEL_HTML_TEMPLATE = r"""<!DOCTYPE html>
   --warn-fg: #991b1b;
 }
 body.dark {
+  color-scheme: dark;
   --bg: #1e2128;
   --fg: #f1f5f9;
   --muted: #94a3b8;
@@ -1858,7 +1862,7 @@ body.dark input[type="number"], body.dark select, body.dark .secondary-btn, body
   background: #1b1e24; color: #f1f5f9; border-color: #3b4252;
 }
 * { box-sizing: border-box; }
-body { margin: 0; padding: 11px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; background: var(--bg); color: var(--fg); color-scheme: dark; }
+body { margin: 0; padding: 11px; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; font-size: 12.5px; background: var(--bg); color: var(--fg); color-scheme: light; }
 .app-shell { width: 100%; max-width: 1120px; margin: 0 auto; }
 .recipe-bar { display: flex; gap: 5px; margin-bottom: 8px; overflow-x: auto; align-items: center; }
 .rec-btn { padding: 4px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--card); color: var(--fg); font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
@@ -1895,6 +1899,9 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 .bom-cell { background: var(--bg); border: 1px solid var(--border); border-radius: 6px; padding: 5px; text-align: center; }
 .bom-num { font-size: 13.5px; font-weight: 700; color: var(--accent); }
 .bom-lbl { font-size: 9.5px; color: var(--muted); }
+
+/* Adaptive Light/Dark handled cleanly via :root + body.dark variables */
+
 </style>
 </head>
 <body>
@@ -1907,14 +1914,8 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
     <button type="button" id="btnLoadLocal" class="lang-sel" style="cursor:pointer;" title="Load saved preset">Load</button>
     <button type="button" id="btnSyncPrinter" class="lang-sel" style="cursor:pointer;" title="Sync printer & plate">Sync</button>
     <select id="uiLangSel" class="lang-sel" title="Language / Idioma">
-      <option value="pt_BR">PT</option>
       <option value="en">EN</option>
-      <option value="es">ES</option>
-      <option value="de">DE</option>
-      <option value="fr">FR</option>
-      <option value="it">IT</option>
-      <option value="zh_CN">中文</option>
-      <option value="ja">日本語</option>
+      <option value="pt_BR">PT-BR</option>
     </select>
   </div>
 </div>
@@ -1926,7 +1927,7 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
   <button type="button" class="rec-btn" data-rec="mb_shop">Multiboard 25mm Shop</button>
   <button type="button" class="rec-btn" data-rec="sk_peg">IKEA SKÅDIS 40mm</button>
 </div>
-<!-- GLOBAL WALL SYSTEM SWITCHER (v2.2.0: HSW + openGrid + Multiboard + SKADIS) -->
+<!-- GLOBAL WALL SYSTEM SWITCHER (v2.3.0: HSW + openGrid + Multiboard + SKADIS) -->
 <div class="sys-bar" style="display:grid;grid-template-columns:1fr 1fr;gap:4px;">
   <button type="button" class="sys-pill active" id="sysHsw" data-sys="hsw">🐝 HSW (23.6mm)</button>
   <button type="button" class="sys-pill" id="sysOg" data-sys="opengrid">🔲 openGrid (28mm)</button>
@@ -2082,21 +2083,21 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 <!-- TAB 5: TOLERANCE CALIBRATION & TOOLS -->
 <div id="tab-labels" class="pane">
   <div class="box">
-    <div class="box-title">🏷️ Multicolor .3MF Wall Labels (AMS / ACE Pro)</div>
-    <label>Labels (comma-separated for Batch Plate)</label>
+    <div class="box-title" id="bLblTitle">🏷️ Multicolor .3MF Wall Labels (AMS / ACE Pro)</div>
+    <label id="lWlTexts">Labels (comma-separated for Batch Plate)</label>
     <input type="text" id="wlTexts" value="PLIERS, WRENCHES, DRILLS, M3, M4, HEX KEYS" style="margin-bottom:6px;">
     <div class="grid-3">
-      <div><label>Workshop Icon</label>
+      <div><label id="lWlIcon">Workshop Icon</label>
         <select id="wlIcon">
           <option value="wrench">Wrench</option><option value="screw">Screw</option><option value="drill">Drill</option>
           <option value="hex">Hex</option><option value="bolt">Bolt</option><option value="sd">SD</option>
           <option value="usb">USB</option><option value="scissors">Cutters</option><option value="none">None</option>
         </select>
       </div>
-      <div><label>Base Color</label><input type="color" id="wlBaseCol" value="#111827" style="height:28px;padding:1px;"></div>
-      <div><label>Text Color</label><input type="color" id="wlTxtCol" value="#facc15" style="height:28px;padding:1px;"></div>
+      <div><label id="lWlBase">Base Color</label><input type="color" id="wlBaseCol" value="#111827" style="height:28px;padding:1px;width:100%;"></div>
+      <div><label id="lWlTxt">Text Color</label><input type="color" id="wlTxtCol" value="#facc15" style="height:28px;padding:1px;width:100%;"></div>
     </div>
-    <button type="button" class="btn-main" id="btnGenWallLabels" style="margin-top:8px;">🏷️ Export Multicolor .3MF Labels (Batch)</button>
+    <button type="button" class="teal-btn" id="btnGenWallLabels" style="margin-top:8px;">🏷️ Export Multicolor .3MF Labels (Batch)</button>
   </div>
 </div>
 
@@ -2123,19 +2124,61 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 const INIT_STATE = __INITIAL_STATE_JSON__;
 const I18N = {
   pt_BR: {
-    tPanel: "🧱 Painéis", tConn: "🔗 Conectores", tAcc: "🪝 Acessórios", tConv: "🔄 STL→HSW", tCal: "📏 Calibração",
-    b1: "1. Planejador de Parede, Auto-Split & Projeto .3MF", oBedHost: "Auto (Impressora Ativa)",
-    btn3mf: "📦 Exportar Kit Completo da Parede (.3MF Multi-Objeto)", btnSplit: "✂️ Carregar Módulo",
-    b2: "2. Grade do Painel & Recorte de Obstáculos (Clique nas células)",
+    tPanel: "🧱 Painéis", tConn: "🔗 Conectores", tAcc: "🪝 Acessórios", tConv: "🔄 STL→HSW", tLbl: "🏷️ Etiquetas .3MF", tCal: "📏 Calibração",
+    b1Title: "1. Planejador de Parede, Auto-Split & Projeto .3MF", oBedHost: "Auto (Impressora Ativa)",
+    lBed: "Mesa", lWallW: "Largura (mm)", lWallH: "Altura (mm)",
+    lbPanels: "Painéis", lbC2: "Con. 2-Vias", lbC4: "Con. 4-Vias", lbPla: "PLA Est.",
+    btnApplyAutoSplit: "✂️ Carregar Módulo", btnGenWall3mf: "📦 Exportar Kit Completo da Parede (.3MF Multi-Objeto)",
+    b2Title: "2. Grade do Painel & Recorte de Obstáculos (Clique nas células)",
+    lCols: "Colunas (X)", lRows: "Linhas (Y)",
+    lEco: "Modo Economy / Lite (~20% menos filamento)", lFrame: "Moldura externa retangular fechada", lFront: "Marcação discreta FRONT ↑ (HSW)",
+    canvasHint: "Clique em qualquer célula para abrir recorte de tomada, interruptor ou parede em L.",
+    btnClearCutouts: "🔄 Restaurar", btnGenPanel: "➕ Gerar Painel (.stl)",
+    bConnTitle: "Conectores (HSW / openGrid / Multiboard / SKÅDIS), Clipes KYZ V2 & Mini-Módulos",
+    lPartType: "Tipo de Peça", lClr1: "Folga de Encaixe (mm)", btnGenConn: "➕ Gerar Peça (.stl)",
+    bAccTitle: "Ganchos, Porta-Bits Magnético, Passa-Cabos, Gridfinity & SKÅDIS",
+    lAccType: "Acessório / Ponte", lSpan: "Fixação / Tamanho Bit", lDimA: "Comp. / Ø Cabo / Ø Ímã", lDimB: "Slots / Bits / Canais / GF-X", lClr2: "Folga (mm)",
+    lLbl45: "Incluir aba de etiqueta a 45° (Mini Prateleira)", btnGenAcc: "➕ Gerar Acessório (.stl)",
+    bConvTitle: "🔄 Converter Qualquer STL da Mesa → Acessório de Parede",
+    convDesc: "Selecione qualquer objeto 3D carregado na mesa do OrcaSlicer. O plugin lê a malha e solda pinos HSW ou openGrid alinhados automaticamente na face escolhida.",
+    lPlateObj: "Objeto na Mesa", lMountFace: "Face de Fixação",
+    lConvClip: "Usar Clipe com Mola KYZ V2 (fácil de remover sem martelo)", btnConvertPlate: "🔄 Converter Modelo da Mesa (.stl)",
+    bLblTitle: "🏷️ Etiquetas Multicolor .3MF (AMS / ACE Pro)", lWlTexts: "Etiquetas (separadas por vírgula para lote)",
+    lWlIcon: "Ícone de Oficina", lWlBase: "Cor Base", lWlTxt: "Cor Texto", btnGenWallLabels: "🏷️ Exportar Etiquetas Multicolor .3MF (Lote)",
+    bCalTitle: "Régua de Calibração de Folga & Sacador de Inserts",
+    calDesc: "Imprima a régua de 5 folgas (-0,10 a +0,22 mm) com chanfro anti-elephant's foot antes de imprimir sua parede.",
+    lCalClr: "Folga Padrão Salva (mm)", lCalChf: "Chanfro Anti-Elephant's Foot (mm)",
+    btnSaveCal: "💾 Salvar", btnGenCalStrip: "📏 Gerar Régua (.stl)", btnGenPuller: "🔧 Gerar Ferramenta Sacadora (.stl)",
     fitOk: "✅ Cabe na mesa ativa", fitWarn: "⚠️ Excede a mesa ativa — use Auto-Split!",
     saved: "💾 Calibração salva!", loadedPlate: "Adicionado na mesa do OrcaSlicer!", savedAt: "Salvo em:",
     noObjs: "(Nenhum modelo na mesa)"
   },
   en: {
-    tPanel: "🧱 Panels", tConn: "🔗 Connectors", tAcc: "🪝 Accessories", tConv: "🔄 STL→HSW", tCal: "📏 Calibration",
-    b1: "1. Wall Planner, Auto-Split & .3MF Wall Kit", oBedHost: "Auto (Active Printer)",
-    btn3mf: "📦 Export Full Wall Kit (.3MF Multi-Object)", btnSplit: "✂️ Load Tile",
-    b2: "2. Panel Grid & Obstacle Cutouts (Click cells)",
+    tPanel: "🧱 Panels", tConn: "🔗 Connectors", tAcc: "🪝 Accessories", tConv: "🔄 STL→HSW", tLbl: "🏷️ .3MF Labels", tCal: "📏 Calibration",
+    b1Title: "1. Wall Planner, Auto-Split & .3MF Wall Kit", oBedHost: "Auto (Active Printer)",
+    lBed: "Build Plate", lWallW: "Width (mm)", lWallH: "Height (mm)",
+    lbPanels: "Panels", lbC2: "2-Way Conn.", lbC4: "4-Way Conn.", lbPla: "Est. PLA",
+    btnApplyAutoSplit: "✂️ Load Tile", btnGenWall3mf: "📦 Export Full Wall Kit (.3MF Multi-Object)",
+    b2Title: "2. Panel Grid & Obstacle Cutouts (Click cells)",
+    lCols: "Columns (X)", lRows: "Rows (Y)",
+    lEco: "Economy / Lite Mode (~20% less filament)", lFrame: "Closed rectangular outer frame", lFront: "Subtle FRONT ↑ orientation mark (HSW)",
+    canvasHint: "Click any cell to create cutouts for wall outlets, switches, or L-shaped walls.",
+    btnClearCutouts: "🔄 Reset", btnGenPanel: "➕ Generate Panel (.stl)",
+    bConnTitle: "Connectors (HSW / openGrid / Multiboard / SKÅDIS), KYZ V2 Clips & Mini-Modules",
+    lPartType: "Part Type", lClr1: "Fit Clearance (mm)", btnGenConn: "➕ Generate Part (.stl)",
+    bAccTitle: "Hooks, Magnetic Bit Holder, Cable Clips, Gridfinity & SKÅDIS",
+    lAccType: "Accessory / Bridge", lSpan: "Mount Span / Bit Size", lDimA: "Length / Cable Ø / Magnet Ø", lDimB: "Slots / Bits / Channels / GF-X", lClr2: "Clearance (mm)",
+    lLbl45: "Include 45° label lip (Mini Shelf)", btnGenAcc: "➕ Generate Accessory (.stl)",
+    bConvTitle: "🔄 Convert Any Plate STL → Wall Accessory",
+    convDesc: "Select any 3D object currently on the OrcaSlicer build plate. The plugin reads its mesh and welds aligned HSW or openGrid mounting plugs onto the chosen face.",
+    lPlateObj: "Plate Object", lMountFace: "Mount Face",
+    lConvClip: "Use KYZ V2 Spring Clip (easy tool-free removal)", btnConvertPlate: "🔄 Convert Plate Model (.stl)",
+    bLblTitle: "🏷️ Multicolor .3MF Wall Labels (AMS / ACE Pro)", lWlTexts: "Labels (comma-separated for Batch Plate)",
+    lWlIcon: "Workshop Icon", lWlBase: "Base Color", lWlTxt: "Text Color", btnGenWallLabels: "🏷️ Export Multicolor .3MF Labels (Batch)",
+    bCalTitle: "Tolerance Calibration Strip & Insert Puller Tool",
+    calDesc: "Print the 5-step clearance strip (-0.10 to +0.22 mm) with anti-elephant's foot chamfer before printing your full wall.",
+    lCalClr: "Saved Default Clearance (mm)", lCalChf: "Anti-Elephant's Foot Chamfer (mm)",
+    btnSaveCal: "💾 Save", btnGenCalStrip: "📏 Generate Calibration Strip (.stl)", btnGenPuller: "🔧 Generate Insert Puller Tool (.stl)",
     fitOk: "✅ Fits active build plate", fitWarn: "⚠️ Exceeds active plate — use Auto-Split!",
     saved: "💾 Calibration saved!", loadedPlate: "Added to OrcaSlicer plate!", savedAt: "Saved at:",
     noObjs: "(No models on plate)"
@@ -2180,19 +2223,71 @@ let excludedSet = new Set();
 let drawnCells = [];
 let lastAutoPlan = null;
 
+const I18N_OPTIONS = {
+  pt_BR: {
+    connType: {
+      "2way": "Conector 2-Vias (Entre Painéis)", "4way": "Conector 4-Vias (Junção)", "1way": "Conector 1-Via (Âncora)",
+      "screw_m3": "Suporte Parede Parafuso M3 (HSW)", "screw_m4": "Suporte Parede Parafuso M4 (HSW)",
+      "clip_hex": "Clipe Mola KYZ V2 (Base Hex)", "clip_rect": "Clipe Mola KYZ V2 (Base Ret.)",
+      "mini_1u": "Mini-Módulo 1U (Furo 13,4mm)", "mini_2u": "Mini-Módulo 2U (Furo 13,4mm)"
+    },
+    accType: {
+      "empty_insert": "Insert Vazio (20mm → 13,4mm)", "hook_single": "Gancho Simples (Multi-Hex)",
+      "hook_double": "Gancho Duplo (Multi-Hex)", "tool_holder": "Porta-Ferramentas / Alicates",
+      "mag_bits": "Porta-Bits Sextavados + Ímãs Neodímio", "cable_clip": "Organizador Passa-Cabos Snap-In",
+      "mini_shelf": "Mini Prateleira + Etiqueta 45°", "gridfinity_shelf": "Prateleira Gridfinity-on-HSW (42mm)",
+      "skadis_adapter": "Adaptador HSW ↔ IKEA SKÅDIS (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / Bits 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Bits 4mm Precisão",
+      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Traseira (-Y → Parede)", "bottom_z": "Base (-Z → Parede)" }
+  },
+  en: {
+    connType: {
+      "2way": "2-Way Connector (Between Panels)", "4way": "4-Way Connector (Junction)", "1way": "1-Way Connector (Anchor)",
+      "screw_m3": "Wall Mount M3 Screw (HSW)", "screw_m4": "Wall Mount M4 Screw (HSW)",
+      "clip_hex": "KYZ V2 Spring Clip (Hex Base)", "clip_rect": "KYZ V2 Spring Clip (Rect. Base)",
+      "mini_1u": "Mini-Module 1U (13.4mm Hole)", "mini_2u": "Mini-Module 2U (13.4mm Hole)"
+    },
+    accType: {
+      "empty_insert": "Empty Insert (20mm → 13.4mm)", "hook_single": "Single Hook (Multi-Hex)",
+      "hook_double": "Double Hook (Multi-Hex)", "tool_holder": "Tool / Pliers Holder",
+      "mag_bits": "Magnetic Hex Bit Holder + Neodymium", "cable_clip": "Snap-In Cable Organizer",
+      "mini_shelf": "Mini Shelf + 45° Label Lip", "gridfinity_shelf": "Gridfinity-on-HSW Shelf (42mm)",
+      "skadis_adapter": "HSW ↔ IKEA SKÅDIS Adapter (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / 1/4\" Bits (6.35mm)", "2v": "2 Hex Vert. / 4mm Precision Bits",
+      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Back Face (-Y → Wall)", "bottom_z": "Bottom Face (-Z → Wall)" }
+  }
+};
+
 function applyLang(code) {
   curLang = (code === "pt_BR") ? "pt_BR" : "en";
-  document.getElementById("uiLangSel").value = code || curLang;
+  document.getElementById("uiLangSel").value = curLang;
   const d = I18N[curLang] || I18N.en;
-  document.getElementById("tPanel").textContent = d.tPanel;
-  document.getElementById("tConn").textContent = d.tConn;
-  document.getElementById("tAcc").textContent = d.tAcc;
-  document.getElementById("tConv").textContent = d.tConv;
-  document.getElementById("tCal").textContent = d.tCal;
-  document.getElementById("b1Title").textContent = d.b1;
-  document.getElementById("btnGenWall3mf").textContent = d.btn3mf;
-  document.getElementById("btnApplyAutoSplit").textContent = d.btnSplit;
-  document.getElementById("b2Title").textContent = d.b2;
+  for (const [id, text] of Object.entries(d)) {
+    const el = document.getElementById(id);
+    if (el) {
+      if (id === "oBedHost") {
+        el.textContent = text + (hostBed ? ` (${Math.round(hostBed.w)}×${Math.round(hostBed.h)}mm)` : "");
+      } else {
+        el.textContent = text;
+      }
+    }
+  }
+  const optMap = I18N_OPTIONS[curLang] || I18N_OPTIONS.en;
+  for (const [selId, labels] of Object.entries(optMap)) {
+    const sel = document.getElementById(selId);
+    if (!sel) continue;
+    for (const opt of sel.options) {
+      if (labels[opt.value]) opt.textContent = labels[opt.value];
+    }
+  }
   updateBedFitBadge();
 }
 
@@ -2770,17 +2865,13 @@ class HSWStudioController:
                     anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
                 )
                 fname = f"{ws}_wall_kit_{int(data.get('wall_w_mm', 500))}x{int(data.get('wall_h_mm', 350))}.3mf"
-                out_path = os.path.join(HSWConfigStore.get_storage_dir(), fname)
-                with open(out_path, "wb") as f:
-                    f.write(raw_3mf)
-                loaded, _ = try_load_stl_into_orca_plate(out_path)
                 post_fn({
                     "type": "file_ready",
                     "filename": fname,
-                    "file_path": out_path,
-                    "loaded_on_plate": loaded,
+                    "file_path": "",
+                    "loaded_on_plate": False,
                     "object_count": meta["object_count"],
-                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if (not loaded and len(raw_3mf) < 8 * 1024 * 1024) else "",
+                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if len(raw_3mf) < 8 * 1024 * 1024 else "",
                 })
             elif msg_type == "generate_labels_3mf":
                 ws = str(data.get("wall_system", "hsw"))
@@ -2794,17 +2885,13 @@ class HSWStudioController:
                     anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
                 )
                 fname = f"{ws}_wall_labels_{meta['count']}x.3mf"
-                out_path = os.path.join(HSWConfigStore.get_storage_dir(), fname)
-                with open(out_path, "wb") as f:
-                    f.write(raw_3mf)
-                loaded, _ = try_load_stl_into_orca_plate(out_path)
                 post_fn({
                     "type": "file_ready",
                     "filename": fname,
-                    "file_path": out_path,
-                    "loaded_on_plate": loaded,
+                    "file_path": "",
+                    "loaded_on_plate": False,
                     "object_count": meta["count"],
-                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if (not loaded and len(raw_3mf) < 8 * 1024 * 1024) else "",
+                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if len(raw_3mf) < 8 * 1024 * 1024 else "",
                 })
             elif msg_type == "convert_plate_object":
                 ws = str(data.get("wall_system", "hsw"))
@@ -2820,14 +2907,10 @@ class HSWStudioController:
                 safe_nm = re.sub(r"[^a-zA-Z0-9_-]+", "_", obj_name)[:32] or "model"
                 fname = f"{safe_nm}_{ws}_mount.stl"
                 stl_bytes = mb.to_binary_stl_bytes(f"Orca HSW Studio v{PLUGIN_VERSION} - {fname}")
-                out_path = os.path.join(HSWConfigStore.get_storage_dir(), fname)
-                with open(out_path, "wb") as f:
-                    f.write(stl_bytes)
-                loaded, _ = try_load_stl_into_orca_plate(out_path)
                 post_fn({
-                    "type": "stl_ready", "filename": fname, "file_path": out_path,
-                    "loaded_on_plate": loaded, "metrics": mb.metrics(),
-                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if (not loaded and len(stl_bytes) < 8 * 1024 * 1024) else "",
+                    "type": "stl_ready", "filename": fname, "file_path": "",
+                    "loaded_on_plate": False, "metrics": mb.metrics(),
+                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if len(stl_bytes) < 8 * 1024 * 1024 else "",
                 })
             elif msg_type == "generate_stl":
                 part = str(data.get("part", "panel")).strip()
@@ -2894,14 +2977,10 @@ class HSWStudioController:
                     raise ValueError(f"Unknown part type: {part}")
 
                 stl_bytes = mb.to_binary_stl_bytes(f"Orca HSW Studio v{PLUGIN_VERSION} - {fname}")
-                out_path = os.path.join(HSWConfigStore.get_storage_dir(), fname)
-                with open(out_path, "wb") as f:
-                    f.write(stl_bytes)
-                loaded, _ = try_load_stl_into_orca_plate(out_path)
                 post_fn({
-                    "type": "stl_ready", "filename": fname, "file_path": out_path,
-                    "loaded_on_plate": loaded, "metrics": mb.metrics(),
-                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if (not loaded and len(stl_bytes) < 6 * 1024 * 1024) else "",
+                    "type": "stl_ready", "filename": fname, "file_path": "",
+                    "loaded_on_plate": False, "metrics": mb.metrics(),
+                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if len(stl_bytes) < 8 * 1024 * 1024 else "",
                 })
         except Exception as exc:
             post_fn({"type": "error", "message": str(exc)})
