@@ -1,17 +1,17 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["numpy", "rectpack"]
+# dependencies = ["numpy"]
 # [tool.orcaslicer.plugin]
 # name = "Orca Honeycomb Storage Wall (HSW) Studio"
-# description = "100% offline 4-system wall storage studio for OrcaSlicer 2.5+ (numpy + rectpack): HSW (23.6mm), openGrid (28mm), Multiboard (25mm) & IKEA SKADIS (40mm) with Auto-Split .3MF kits, rectpack plate nesting, STL-to-Wall conversion, multicolor .3MF labels, hooks, shelves & calibration strip."
+# description = "100% offline 4-system wall storage studio for OrcaSlicer 2.5+ (NumPy-only): HSW (23.6mm), openGrid (28mm), Multiboard (25mm) & IKEA SKADIS (40mm) with Auto-Split .3MF kits, MaxRects plate nesting, STL-to-Wall conversion, multicolor .3MF labels, hooks, shelves & calibration strip."
 # author = "sevenlabs3d"
-# version = "2.3.0"
+# version = "2.3.1"
 # ///
 """
-Orca HSW Studio — v2.3.0 (by sevenlabs3d)
+Orca HSW Studio — v2.3.1 (by sevenlabs3d)
 
 100% Offline 4-System Wall Storage Studio (HSW 23.6mm + openGrid 28mm + Multiboard 25mm + IKEA SKADIS 40mm)
-for OrcaSlicer 2.5+. Powered by NumPy + rectpack (watertight STL & multi-object/multicolor .3MF, strictly Low risk).
+for OrcaSlicer 2.5+. Powered by pure NumPy (watertight STL & multi-object/multicolor .3MF, strictly Low risk).
 """
 import base64
 import io
@@ -38,12 +38,125 @@ try:
 except ImportError:
     np = None
 
-try:
-    from rectpack import newPacker as _rp_new_packer  # type: ignore
-except ImportError:
-    _rp_new_packer = None  # type: ignore
 
-PLUGIN_VERSION = "2.3.0"
+class _MaxRectsRect:
+    __slots__ = ("x", "y", "width", "height", "rid")
+    def __init__(self, x: float, y: float, width: float, height: float, rid: Any = None) -> None:
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+        self.rid = rid
+
+
+class _MaxRectsBin:
+    """Pure-Python MaxRects-BSSF 2D bin packer (zero external deps)."""
+    def __init__(self, width: float, height: float, rotation: bool = True) -> None:
+        self.width = float(width)
+        self.height = float(height)
+        self.rotation = bool(rotation)
+        self.free_rects: List[Tuple[float, float, float, float]] = [(0.0, 0.0, self.width, self.height)]
+        self.used_rects: List[_MaxRectsRect] = []
+
+    def _find_pos(self, rw: float, rh: float) -> Optional[Tuple[float, float, float, float, float, float]]:
+        best = None
+        best_short = float("inf")
+        best_long = float("inf")
+        for fx, fy, fw, fh in self.free_rects:
+            if rw <= fw + 1e-6 and rh <= fh + 1e-6:
+                ss = min(abs(fw - rw), abs(fh - rh))
+                ls = max(abs(fw - rw), abs(fh - rh))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rw, rh, ss, ls)
+            if self.rotation and abs(rw - rh) > 1e-6 and rh <= fw + 1e-6 and rw <= fh + 1e-6:
+                ss = min(abs(fw - rh), abs(fh - rw))
+                ls = max(abs(fw - rh), abs(fh - rw))
+                if ss < best_short or (abs(ss - best_short) <= 1e-6 and ls < best_long):
+                    best_short, best_long = ss, ls
+                    best = (fx, fy, rh, rw, ss, ls)
+        return best
+
+    def insert(self, rw: float, rh: float, rid: Any = None) -> bool:
+        pos = self._find_pos(float(rw), float(rh))
+        if pos is None:
+            return False
+        px, py, pw, ph, _, _ = pos
+        self.used_rects.append(_MaxRectsRect(px, py, pw, ph, rid))
+        new_free: List[Tuple[float, float, float, float]] = []
+        for fx, fy, fw, fh in self.free_rects:
+            if px >= fx + fw - 1e-6 or px + pw <= fx + 1e-6 or py >= fy + fh - 1e-6 or py + ph <= fy + 1e-6:
+                new_free.append((fx, fy, fw, fh))
+                continue
+            if px > fx + 1e-6:
+                new_free.append((fx, fy, px - fx, fh))
+            if px + pw < fx + fw - 1e-6:
+                new_free.append((px + pw, fy, (fx + fw) - (px + pw), fh))
+            if py > fy + 1e-6:
+                new_free.append((fx, fy, fw, py - fy))
+            if py + ph < fy + fh - 1e-6:
+                new_free.append((fx, py + ph, fw, (fy + fh) - (py + ph)))
+        pruned: List[Tuple[float, float, float, float]] = []
+        for i, a in enumerate(new_free):
+            ax, ay, aw, ah = a
+            if aw <= 1e-6 or ah <= 1e-6:
+                continue
+            contained = False
+            for j, b in enumerate(new_free):
+                if i == j:
+                    continue
+                bx, by, bw, bh = b
+                if ax >= bx - 1e-6 and ay >= by - 1e-6 and ax + aw <= bx + bw + 1e-6 and ay + ah <= by + bh + 1e-6:
+                    if not (abs(ax - bx) <= 1e-6 and abs(ay - by) <= 1e-6 and abs(aw - bw) <= 1e-6 and abs(ah - bh) <= 1e-6 and i < j):
+                        contained = True
+                        break
+            if not contained:
+                pruned.append(a)
+        self.free_rects = pruned
+        return True
+
+    def __iter__(self):
+        return iter(self.used_rects)
+
+
+class _MaxRectsPacker:
+    """Built-in pure-Python MaxRects-BSSF 2D plate nesting engine."""
+    def __init__(self, rotation: bool = True) -> None:
+        self._rotation = bool(rotation)
+        self._rects: List[Tuple[float, float, Any]] = []
+        self._bins: List[_MaxRectsBin] = []
+
+    def add_rect(self, width: float, height: float, rid: Any = None) -> None:
+        self._rects.append((float(width), float(height), rid))
+
+    def add_bin(self, width: float, height: float, count: int = 1) -> None:
+        for _ in range(max(1, int(count))):
+            self._bins.append(_MaxRectsBin(float(width), float(height), rotation=self._rotation))
+
+    def pack(self) -> None:
+        ordered = sorted(self._rects, key=lambda r: max(r[0], r[1]) * min(r[0], r[1]), reverse=True)
+        for rw, rh, rid in ordered:
+            for abin in self._bins:
+                if abin.insert(rw, rh, rid):
+                    break
+
+    def rect_list(self) -> List[Tuple[int, float, float, float, float, Any]]:
+        out: List[Tuple[int, float, float, float, float, Any]] = []
+        for b_idx, abin in enumerate(self._bins):
+            for r in abin.used_rects:
+                out.append((b_idx, r.x, r.y, r.width, r.height, r.rid))
+        return out
+
+    def __iter__(self):
+        return iter([b for b in self._bins if b.used_rects])
+
+
+def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
+    return _MaxRectsPacker(rotation=rotation)
+
+_rp_new_packer = _builtin_new_packer
+
+PLUGIN_VERSION = "2.3.1"
 PLUGIN_NAME = "Orca Honeycomb Storage Wall (HSW) Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
@@ -1057,7 +1170,7 @@ class HSWGeometryEngine:
                     for idx, (name, mb, _, _) in enumerate(items):
                         b_idx, px, py = placed[idx]
                         out.append((name, mb, (b_idx * bed_stride + px, py, 0.0)))
-                    return out, max_bin + 1, "rectpack"
+                    return out, max_bin + 1, "maxrects"
             except Exception:
                 pass
         # Deterministic shelf-packing fallback
@@ -1085,7 +1198,7 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """v2.3.0: Export complete multi-object .3MF project with native connectors & rectpack multi-bed nesting."""
+        """v2.3.0: Export complete multi-object .3MF project with native connectors & built-in MaxRects multi-bed nesting."""
         plan = HSWGeometryEngine.plan_wall_auto_split(wall_w_mm, wall_h_mm, bed_w_mm, bed_h_mm, economy_mode, wall_system)
         raw_items: List[Tuple[str, MeshBuilder, float, float]] = []
         for t in plan["tiles"]:
@@ -1513,6 +1626,8 @@ class HSWConfigStore:
         "economy_mode": False,
         "wall_system": "hsw",
         "ui_language": "auto",
+        "export_mode": "download",
+        "custom_export_dir": "",
         "ui_access_mode": "sidebar",
     }
 
@@ -1544,7 +1659,7 @@ class HSWConfigStore:
 
     @classmethod
     def save(cls, data: Dict[str, Any], cap: Any = None) -> Dict[str, Any]:
-        for k in ("clearance_mm", "anti_elephant_chamfer", "economy_mode", "wall_system", "ui_language", "ui_access_mode"):
+        for k in ("clearance_mm", "anti_elephant_chamfer", "economy_mode", "wall_system", "ui_language", "ui_access_mode", "export_mode", "custom_export_dir"):
             if k in data:
                 cls._cache[k] = data[k]
         if cap is not None and hasattr(cap, "set_config"):
@@ -1724,19 +1839,30 @@ select, input[type="number"] { width: 100%; padding: 6px 8px; border: 1px solid 
   </div>
   <label class="chk"><input type="checkbox" id="cfgEco"> <span id="cLblEco">Economy / Lite mode by default (~20% less filament)</span></label>
 </div>
+<div class="card">
+  <label id="cLblExpMode">📂 Export Destination (.3MF / .STL):</label>
+  <select id="cfgExportMode">
+    <option value="download">Instant Download (Default · Zero Pop-ups)</option>
+    <option value="custom_dir">Save Directly to Custom Folder</option>
+  </select>
+  <div id="cfgExportDirWrap" style="display:none; margin-top:6px;">
+    <label id="cLblExpDir">📁 Custom Export Folder Path:</label>
+    <input type="text" id="cfgExportDir" placeholder="e.g. D:\\3DPrints\\HSW or ~/HSW">
+  </div>
+</div>
 <button type="button" class="btn" id="btnSaveCfg">💾 Save Settings</button>
 <div id="cfgStatus" class="st"></div>
 <script>
 const CFG_INIT = __INITIAL_CFG_JSON__;
 const CFG_I18N = {
-  pt_BR: { title: "⚙️ Configuração — Orca HSW Studio", lang: "🌐 Idioma / Language:", sys: "🧱 Sistema de Parede Padrão:", mode: "🖥️ Modo de Exibição:", m_side: "📌 Abrir Barra Lateral Automaticamente (Recomendado)", m_page: "🗂️ Aba Superior (HSW Studio)", clr: "📏 Folga Padrão (mm):", chf: "📐 Chanfro Anti-Elephant's Foot (mm):", eco: "Modo Economy / Lite como padrão (~20% menos filamento)", save: "💾 Salvar Configurações", ok: "✅ Configurações salvas!" },
-  en: { title: "⚙️ Configuration — Orca HSW Studio", lang: "🌐 Language / Idioma:", sys: "🧱 Default Wall System:", mode: "🖥️ Plugin Display Mode:", m_side: "📌 Auto-Open Side Dock Panel (Recommended)", m_page: "🗂️ Top Navigation Tab (HSW Studio)", clr: "📏 Default Fit Clearance (mm):", chf: "📐 Anti-Elephant's-Foot Chamfer (mm):", eco: "Economy / Lite mode by default (~20% less filament)", save: "💾 Save Settings", ok: "✅ Settings saved!" },
-  es: { title: "⚙️ Configuración — Orca HSW Studio", lang: "🌐 Idioma:", sys: "🧱 Sistema de Pared:", mode: "🖥️ Modo de Visualización:", m_side: "📌 Abrir Panel Lateral Automáticamente", m_page: "🗂️ Pestaña Superior (HSW Studio)", clr: "📏 Holgura Predeterminada (mm):", chf: "📐 Chaflán Anti-Pata de Elefante (mm):", eco: "Modo Economy / Lite por defecto", save: "💾 Guardar", ok: "✅ ¡Guardado!" },
-  de: { title: "⚙️ Einstellungen — Orca HSW Studio", lang: "🌐 Sprache:", sys: "🧱 Standard-Wandsystem:", mode: "🖥️ Anzeigemodus:", m_side: "📌 Seitenleiste automatisch öffnen", m_page: "🗂️ Oberer Tab (HSW Studio)", clr: "📏 Standard-Passspiel (mm):", chf: "📐 Elefantenfuß-Fase (mm):", eco: "Economy / Lite-Modus standardmäßig", save: "💾 Speichern", ok: "✅ Gespeichert!" },
-  fr: { title: "⚙️ Paramètres — Orca HSW Studio", lang: "🌐 Langue :", sys: "🧱 Système mural :", mode: "🖥️ Mode d'affichage :", m_side: "📌 Ouvrir le panneau latéral automatiquement", m_page: "🗂️ Onglet supérieur (HSW Studio)", clr: "📏 Jeu par défaut (mm) :", chf: "📐 Chanfrein anti-pied (mm) :", eco: "Mode Economy / Lite par défaut", save: "💾 Enregistrer", ok: "✅ Enregistré !" },
-  it: { title: "⚙️ Impostazioni — Orca HSW Studio", lang: "🌐 Lingua:", sys: "🧱 Sistema parete:", mode: "🖥️ Modalità:", m_side: "📌 Apri pannello laterale automaticamente", m_page: "🗂️ Scheda superiore (HSW Studio)", clr: "📏 Tolleranza predefinita (mm):", chf: "📐 Smusso anti-zampa (mm):", eco: "Modalità Economy / Lite predefinita", save: "💾 Salva", ok: "✅ Salvato!" },
-  zh_CN: { title: "⚙️ 设置 — Orca HSW Studio", lang: "🌐 语言:", sys: "🧱 默认墙面系统:", mode: "🖥️ 显示模式:", m_side: "📌 自动打开侧边栏面板", m_page: "🗂️ 顶部标签页 (HSW Studio)", clr: "📏 默认间隙 (mm):", chf: "📐 防象脚倒角 (mm):", eco: "默认启用节能模式", save: "💾 保存设置", ok: "✅ 已保存！" },
-  ja: { title: "⚙️ 設定 — Orca HSW Studio", lang: "🌐 言語:", sys: "🧱 標準ウォール規格:", mode: "🖥️ 表示モード:", m_side: "📌 サイドパネルを自動で開く", m_page: "🗂️ 上部タブ (HSW Studio)", clr: "📏 標準クリアランス (mm):", chf: "📐 象足防止面取り (mm):", eco: "エコノミーモードをデフォルト", save: "💾 保存", ok: "✅ 保存しました！" }
+  pt_BR: { expMode: "📂 Destino de Exportação (.3MF / .STL):", expDl: "⬇️ Download Instantâneo (Padrão · Sem Pop-ups)", expDir: "📁 Salvar Direto em Pasta Personalizada", expPath: "📁 Caminho da Pasta Destino:", title: "⚙️ Configuração — Orca HSW Studio", lang: "🌐 Idioma / Language:", sys: "🧱 Sistema de Parede Padrão:", mode: "🖥️ Modo de Exibição:", m_side: "📌 Abrir Barra Lateral Automaticamente (Recomendado)", m_page: "🗂️ Aba Superior (HSW Studio)", clr: "📏 Folga Padrão (mm):", chf: "📐 Chanfro Anti-Elephant's Foot (mm):", eco: "Modo Economy / Lite como padrão (~20% menos filamento)", save: "💾 Salvar Configurações", ok: "✅ Configurações salvas!" },
+  en: { expMode: "📂 Export Destination (.3MF / .STL):", expDl: "⬇️ Instant Download (Default · Zero Pop-ups)", expDir: "📁 Save Directly to Custom Folder", expPath: "📁 Custom Export Folder Path:", title: "⚙️ Configuration — Orca HSW Studio", lang: "🌐 Language / Idioma:", sys: "🧱 Default Wall System:", mode: "🖥️ Plugin Display Mode:", m_side: "📌 Auto-Open Side Dock Panel (Recommended)", m_page: "🗂️ Top Navigation Tab (HSW Studio)", clr: "📏 Default Fit Clearance (mm):", chf: "📐 Anti-Elephant's-Foot Chamfer (mm):", eco: "Economy / Lite mode by default (~20% less filament)", save: "💾 Save Settings", ok: "✅ Settings saved!" },
+  es: { expMode: "📂 Destino de Exportación (.3MF / .STL):", expDl: "⬇️ Descarga Instantánea (Predeterminado)", expDir: "📁 Guardar en Carpeta Personalizada", expPath: "📁 Ruta de Carpeta Destino:", title: "⚙️ Configuración — Orca HSW Studio", lang: "🌐 Idioma:", sys: "🧱 Sistema de Pared:", mode: "🖥️ Modo de Visualización:", m_side: "📌 Abrir Panel Lateral Automáticamente", m_page: "🗂️ Pestaña Superior (HSW Studio)", clr: "📏 Holgura Predeterminada (mm):", chf: "📐 Chaflán Anti-Pata de Elefante (mm):", eco: "Modo Economy / Lite por defecto", save: "💾 Guardar", ok: "✅ ¡Guardado!" },
+  de: { expMode: "📂 Exportziel (.3MF / .STL):", expDl: "⬇️ Sofort-Download (Standard · Keine Pop-ups)", expDir: "📁 Direkt in eigenen Ordner speichern", expPath: "📁 Benutzerdefinierter Ordnerpfad:", title: "⚙️ Einstellungen — Orca HSW Studio", lang: "🌐 Sprache:", sys: "🧱 Standard-Wandsystem:", mode: "🖥️ Anzeigemodus:", m_side: "📌 Seitenleiste automatisch öffnen", m_page: "🗂️ Oberer Tab (HSW Studio)", clr: "📏 Standard-Passspiel (mm):", chf: "📐 Elefantenfuß-Fase (mm):", eco: "Economy / Lite-Modus standardmäßig", save: "💾 Speichern", ok: "✅ Gespeichert!" },
+  fr: { expMode: "📂 Destination d\'Export (.3MF / .STL) :", expDl: "⬇️ Téléchargement Instantané (Par défaut)", expDir: "📁 Enregistrer dans un Dossier Personnalisé", expPath: "📁 Chemin du Dossier Cible :", title: "⚙️ Paramètres — Orca HSW Studio", lang: "🌐 Langue :", sys: "🧱 Système mural :", mode: "🖥️ Mode d'affichage :", m_side: "📌 Ouvrir le panneau latéral automatiquement", m_page: "🗂️ Onglet supérieur (HSW Studio)", clr: "📏 Jeu par défaut (mm) :", chf: "📐 Chanfrein anti-pied (mm) :", eco: "Mode Economy / Lite par défaut", save: "💾 Enregistrer", ok: "✅ Enregistré !" },
+  it: { expMode: "📂 Destinazione Esportazione (.3MF / .STL):", expDl: "⬇️ Download Istantaneo (Predefinito)", expDir: "📁 Salva in Cartella Personalizzata", expPath: "📁 Percorso Cartella Destinazione:", title: "⚙️ Impostazioni — Orca HSW Studio", lang: "🌐 Lingua:", sys: "🧱 Sistema parete:", mode: "🖥️ Modalità:", m_side: "📌 Apri pannello laterale automaticamente", m_page: "🗂️ Scheda superiore (HSW Studio)", clr: "📏 Tolleranza predefinita (mm):", chf: "📐 Smusso anti-zampa (mm):", eco: "Modalità Economy / Lite predefinita", save: "💾 Salva", ok: "✅ Salvato!" },
+  zh_CN: { expMode: "📂 导出位置 (.3MF / .STL):", expDl: "⬇️ 即时下载（默认 · 无弹窗）", expDir: "📁 直接保存到自定义文件夹", expPath: "📁 自定义导出文件夹路径:", title: "⚙️ 设置 — Orca HSW Studio", lang: "🌐 语言:", sys: "🧱 默认墙面系统:", mode: "🖥️ 显示模式:", m_side: "📌 自动打开侧边栏面板", m_page: "🗂️ 顶部标签页 (HSW Studio)", clr: "📏 默认间隙 (mm):", chf: "📐 防象脚倒角 (mm):", eco: "默认启用节能模式", save: "💾 保存设置", ok: "✅ 已保存！" },
+  ja: { expMode: "📂 出力先 (.3MF / .STL):", expDl: "⬇️ 即時ダウンロード（標準・ポップアップなし）", expDir: "📁 指定フォルダへ直接保存", expPath: "📁 保存先フォルダパス:", title: "⚙️ 設定 — Orca HSW Studio", lang: "🌐 言語:", sys: "🧱 標準ウォール規格:", mode: "🖥️ 表示モード:", m_side: "📌 サイドパネルを自動で開く", m_page: "🗂️ 上部タブ (HSW Studio)", clr: "📏 標準クリアランス (mm):", chf: "📐 象足防止面取り (mm):", eco: "エコノミーモードをデフォルト", save: "💾 保存", ok: "✅ 保存しました！" }
 };
 function _parseLum(val) {
   if (!val) return null;
@@ -1780,7 +1906,14 @@ function applyCfgLang(code) {
   document.getElementById("cLblClr").textContent = d.clr;
   document.getElementById("cLblChf").textContent = d.chf;
   document.getElementById("cLblEco").textContent = d.eco;
+  document.getElementById("cLblExpMode").textContent = d.expMode;
+  document.getElementById("cfgExportMode").options[0].textContent = d.expDl;
+  document.getElementById("cfgExportMode").options[1].textContent = d.expDir;
+  document.getElementById("cLblExpDir").textContent = d.expPath;
   document.getElementById("btnSaveCfg").textContent = d.save;
+}
+function syncCfgExportDir() {
+  document.getElementById("cfgExportDirWrap").style.display = (document.getElementById("cfgExportMode").value === "custom_dir") ? "block" : "none";
 }
 (function init() {
   let cfg = Object.assign({}, CFG_INIT);
@@ -1796,9 +1929,13 @@ function applyCfgLang(code) {
   document.getElementById("cfgClr").value = Number(cfg.clearance_mm !== undefined ? cfg.clearance_mm : 0.10).toFixed(2);
   document.getElementById("cfgChf").value = Number(cfg.anti_elephant_chamfer !== undefined ? cfg.anti_elephant_chamfer : 0.40).toFixed(2);
   document.getElementById("cfgEco").checked = Boolean(cfg.economy_mode);
+  document.getElementById("cfgExportMode").value = cfg.export_mode || "download";
+  document.getElementById("cfgExportDir").value = cfg.custom_export_dir || "";
+  syncCfgExportDir();
   applyCfgLang(cfg.ui_language || "auto");
 })();
 document.getElementById("cfgLang").addEventListener("change", e => applyCfgLang(e.target.value));
+document.getElementById("cfgExportMode").addEventListener("change", syncCfgExportDir);
 document.getElementById("btnSaveCfg").addEventListener("click", () => {
   const payload = {
     ui_language: document.getElementById("cfgLang").value || "auto",
@@ -1807,6 +1944,8 @@ document.getElementById("btnSaveCfg").addEventListener("click", () => {
     clearance_mm: Number(document.getElementById("cfgClr").value) || 0.10,
     anti_elephant_chamfer: Number(document.getElementById("cfgChf").value) || 0.40,
     economy_mode: document.getElementById("cfgEco").checked,
+    export_mode: document.getElementById("cfgExportMode").value || "download",
+    custom_export_dir: document.getElementById("cfgExportDir").value.trim(),
   };
   try {
     if (window.orca && typeof window.orca.saveConfig === "function") window.orca.saveConfig(JSON.stringify(payload));
@@ -1909,13 +2048,19 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 <div class="hdr">
   <h2><span>Orca HSW Studio</span><span class="badge">v__PLUGIN_VERSION__</span></h2>
   <div style="display:flex; align-items:center; gap:5px;">
-    <span id="printerMeta" style="font-size:10px; color:var(--muted);">100% Offline · rectpack</span>
+    <span id="printerMeta" style="font-size:10px; color:var(--muted);">100% Offline · MaxRects</span>
     <button type="button" id="btnSaveLocal" class="lang-sel" style="cursor:pointer;" title="Save preset locally">Save</button>
     <button type="button" id="btnLoadLocal" class="lang-sel" style="cursor:pointer;" title="Load saved preset">Load</button>
     <button type="button" id="btnSyncPrinter" class="lang-sel" style="cursor:pointer;" title="Sync printer & plate">Sync</button>
     <select id="uiLangSel" class="lang-sel" title="Language / Idioma">
       <option value="en">EN</option>
       <option value="pt_BR">PT-BR</option>
+      <option value="es">ES</option>
+      <option value="de">DE</option>
+      <option value="fr">FR</option>
+      <option value="it">IT</option>
+      <option value="zh_CN">中文</option>
+      <option value="ja">日本語</option>
     </select>
   </div>
 </div>
@@ -2043,7 +2188,7 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
       <div>
         <label id="lSpan">Fixação / Bit Size</label>
         <select id="accSpan">
-          <option value="1">1 Hex / Bits 1/4" (6.35mm)</option>
+          <option value="1">1 Hex / Bits 1/4\" (6.35mm)</option>
           <option value="2v">2 Hex Vert. / Bits 4mm Precisão</option>
           <option value="2h">2 Hex Horiz. (40.88 mm)</option>
           <option value="3h">3 Hex Horiz. (81.76 mm)</option>
@@ -2115,6 +2260,20 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
     </div>
     <button type="button" class="secondary-btn" id="btnGenPuller" style="width:100%; margin-top:7px;">🔧 Gerar Ferramenta Sacadora (.stl)</button>
   </div>
+  <div class="box" style="margin-top:8px;">
+    <div class="box-title" id="bExpTitle">📂 Export Destination (.3MF / .STL)</div>
+    <label id="lExpMode">Mode</label>
+    <select id="exportModeSel">
+      <option value="download">Instant Download (Default · Zero Pop-ups)</option>
+      <option value="custom_dir">Save Directly to Custom Folder</option>
+    </select>
+    <div id="customExportDirWrap" style="display:none; margin-top:6px;">
+      <label id="lExpDir">Custom Export Folder Path</label>
+      <input type="text" id="customExportDir" placeholder="e.g. D:\\3DPrints\\HSW or ~/HSW">
+      <p class="hint" id="expDirHint" style="margin:4px 0 0;">Files are saved directly into this folder (falls back to Instant Download if unavailable).</p>
+    </div>
+    <button type="button" class="secondary-btn" id="btnSaveExp" style="width:100%; margin-top:7px;">💾 Save Export Folder</button>
+  </div>
 </div>
 
 <div id="statusBox" class="status"></div>
@@ -2124,6 +2283,7 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
 const INIT_STATE = __INITIAL_STATE_JSON__;
 const I18N = {
   pt_BR: {
+    bExpTitle: "📂 Pasta de Destino (.3MF / .STL)", lExpMode: "Modo de Exportação", lExpDir: "Caminho da Pasta Destino", expDirHint: "Os arquivos são salvos direto nessa pasta (volta para Download Instantâneo se indisponível).", btnSaveExp: "💾 Salvar Pasta Destino", expSaved: "📂 Destino de exportação salvo!", 
     tPanel: "🧱 Painéis", tConn: "🔗 Conectores", tAcc: "🪝 Acessórios", tConv: "🔄 STL→HSW", tLbl: "🏷️ Etiquetas .3MF", tCal: "📏 Calibração",
     b1Title: "1. Planejador de Parede, Auto-Split & Projeto .3MF", oBedHost: "Auto (Impressora Ativa)",
     lBed: "Mesa", lWallW: "Largura (mm)", lWallH: "Altura (mm)",
@@ -2154,6 +2314,7 @@ const I18N = {
     noObjs: "(Nenhum modelo na mesa)"
   },
   en: {
+    bExpTitle: "📂 Export Destination (.3MF / .STL)", lExpMode: "Export Mode", lExpDir: "Custom Export Folder Path", expDirHint: "Files are saved directly into this folder (falls back to Instant Download if unavailable).", btnSaveExp: "💾 Save Export Folder", expSaved: "📂 Export destination saved!", 
     tPanel: "🧱 Panels", tConn: "🔗 Connectors", tAcc: "🪝 Accessories", tConv: "🔄 STL→HSW", tLbl: "🏷️ .3MF Labels", tCal: "📏 Calibration",
     b1Title: "1. Wall Planner, Auto-Split & .3MF Wall Kit", oBedHost: "Auto (Active Printer)",
     lBed: "Build Plate", lWallW: "Width (mm)", lWallH: "Height (mm)",
@@ -2182,6 +2343,192 @@ const I18N = {
     fitOk: "✅ Fits active build plate", fitWarn: "⚠️ Exceeds active plate — use Auto-Split!",
     saved: "💾 Calibration saved!", loadedPlate: "Added to OrcaSlicer plate!", savedAt: "Saved at:",
     noObjs: "(No models on plate)"
+  },
+  es: {
+    bExpTitle: "📂 Carpeta de Destino (.3MF / .STL)", lExpMode: "Modo de Exportación", lExpDir: "Ruta de la Carpeta Destino", expDirHint: "Los archivos se guardan directamente en esta carpeta (vuelve a Descarga Instantánea si no está disponible).", btnSaveExp: "💾 Guardar Carpeta", expSaved: "📂 ¡Destino de exportación guardado!", 
+    tPanel: "🧱 Paneles", tConn: "🔗 Conectores", tAcc: "🪝 Accesorios", tConv: "🔄 STL→HSW", tLbl: "🏷️ Etiquetas .3MF", tCal: "📏 Calibración",
+    b1Title: "1. Planificador de Pared, Auto-Split y Kit .3MF", oBedHost: "Auto (Impresora Activa)",
+    lBed: "Cama", lWallW: "Ancho (mm)", lWallH: "Alto (mm)",
+    lbPanels: "Paneles", lbC2: "Con. 2-Vías", lbC4: "Con. 4-Vías", lbPla: "PLA Est.",
+    btnApplyAutoSplit: "✂️ Cargar Módulo", btnGenWall3mf: "📦 Exportar Kit Completo de Pared (.3MF Multi-Objeto)",
+    b2Title: "2. Cuadrícula del Panel y Recortes (Haz clic en celdas)",
+    lCols: "Columnas (X)", lRows: "Filas (Y)",
+    lEco: "Modo Economy / Lite (~20% menos filamento)", lFrame: "Marco exterior rectangular cerrado", lFront: "Marca discreta FRONT ↑ (HSW)",
+    canvasHint: "Haz clic en cualquier celda para recortar enchufes, interruptores o paredes en L.",
+    btnClearCutouts: "🔄 Restaurar", btnGenPanel: "➕ Generar Panel (.stl)",
+    bConnTitle: "Conectores (HSW / openGrid / Multiboard / SKÅDIS), Clips KYZ V2 y Mini-Módulos",
+    lPartType: "Tipo de Pieza", lClr1: "Holgura de Encaje (mm)", btnGenConn: "➕ Generar Pieza (.stl)",
+    bAccTitle: "Ganchos, Portapuntas Magnético, Pasacables, Gridfinity y SKÅDIS",
+    lAccType: "Accesorio / Puente", lSpan: "Fijación / Tamaño Punta", lDimA: "Long. / Ø Cable / Ø Imán", lDimB: "Ranuras / Puntas / Canales / GF-X", lClr2: "Holgura (mm)",
+    lLbl45: "Incluir pestaña de etiqueta a 45° (Mini Estante)", btnGenAcc: "➕ Generar Accesorio (.stl)",
+    bConvTitle: "🔄 Convertir Cualquier STL de la Cama → Accesorio de Pared",
+    convDesc: "Selecciona cualquier objeto 3D cargado en la cama de OrcaSlicer. El plugin lee la malla y suelda conectores HSW u openGrid alineados en la cara elegida.",
+    lPlateObj: "Objeto en Cama", lMountFace: "Cara de Montaje",
+    lConvClip: "Usar Clip con Resorte KYZ V2 (extracción sin herramientas)", btnConvertPlate: "🔄 Convertir Modelo de Cama (.stl)",
+    bLblTitle: "🏷️ Etiquetas Multicolor .3MF (AMS / ACE Pro)", lWlTexts: "Etiquetas (separadas por coma para lote)",
+    lWlIcon: "Icono de Taller", lWlBase: "Color Base", lWlTxt: "Color Texto", btnGenWallLabels: "🏷️ Exportar Etiquetas Multicolor .3MF (Lote)",
+    bCalTitle: "Regla de Calibración de Holgura y Extractor de Inserts",
+    calDesc: "Imprime la regla de 5 holgas (-0,10 a +0,22 mm) con chaflán anti-pata de elefante antes de imprimir tu pared completa.",
+    lCalClr: "Holgura Predeterminada (mm)", lCalChf: "Chaflán Anti-Pata de Elefante (mm)",
+    btnSaveCal: "💾 Guardar", btnGenCalStrip: "📏 Generar Regla (.stl)", btnGenPuller: "🔧 Generar Extractor (.stl)",
+    fitOk: "✅ Cabe en la cama activa", fitWarn: "⚠️ Excede la cama activa — ¡usa Auto-Split!",
+    saved: "💾 ¡Calibración guardada!", loadedPlate: "¡Añadido a la cama de OrcaSlicer!", savedAt: "Guardado en:",
+    noObjs: "(Sin modelos en la cama)"
+  },
+  de: {
+    bExpTitle: "📂 Zielordner (.3MF / .STL)", lExpMode: "Exportmodus", lExpDir: "Benutzerdefinierter Ordnerpfad", expDirHint: "Dateien werden direkt in diesem Ordner gespeichert (Fallback auf Sofort-Download bei Fehler).", btnSaveExp: "💾 Zielordner speichern", expSaved: "📂 Exportziel gespeichert!", 
+    tPanel: "🧱 Paneele", tConn: "🔗 Verbinder", tAcc: "🪝 Zubehör", tConv: "🔄 STL→HSW", tLbl: "🏷️ .3MF-Etiketten", tCal: "📏 Kalibrierung",
+    b1Title: "1. Wandplaner, Auto-Split & .3MF-Wandkit", oBedHost: "Auto (Aktiver Drucker)",
+    lBed: "Druckbett", lWallW: "Breite (mm)", lWallH: "Höhe (mm)",
+    lbPanels: "Paneele", lbC2: "2-Wege-Verb.", lbC4: "4-Wege-Verb.", lbPla: "PLA ca.",
+    btnApplyAutoSplit: "✂️ Kachel laden", btnGenWall3mf: "📦 Komplettes Wandkit exportieren (.3MF Multi-Objekt)",
+    b2Title: "2. Paneelraster & Ausschnitte (Zellen anklicken)",
+    lCols: "Spalten (X)", lRows: "Zeilen (Y)",
+    lEco: "Economy / Lite-Modus (~20% weniger Filament)", lFrame: "Geschlossener Rechteck-Außenrahmen", lFront: "Dezente FRONT ↑ Markierung (HSW)",
+    canvasHint: "Klicke eine Zelle an, um Ausschnitte für Steckdosen, Schalter oder L-Wände zu erstellen.",
+    btnClearCutouts: "🔄 Zurücksetzen", btnGenPanel: "➕ Paneel erzeugen (.stl)",
+    bConnTitle: "Verbinder (HSW / openGrid / Multiboard / SKÅDIS), KYZ V2 Clips & Mini-Module",
+    lPartType: "Teiletyp", lClr1: "Passspiel (mm)", btnGenConn: "➕ Teil erzeugen (.stl)",
+    bAccTitle: "Haken, Magnet-Bithalter, Kabelclips, Gridfinity & SKÅDIS",
+    lAccType: "Zubehör / Adapter", lSpan: "Spannweite / Bit-Größe", lDimA: "Länge / Kabel-Ø / Magnet-Ø", lDimB: "Slots / Bits / Kanäle / GF-X", lClr2: "Spiel (mm)",
+    lLbl45: "45°-Etikettenlippe einfügen (Mini-Regal)", btnGenAcc: "➕ Zubehör erzeugen (.stl)",
+    bConvTitle: "🔄 Beliebige STL vom Druckbett → Wandzubehör umwandeln",
+    convDesc: "Wähle ein 3D-Objekt auf dem OrcaSlicer-Druckbett. Das Plugin liest das Mesh und fügt ausgerichtete HSW- oder openGrid-Stecker an der gewählten Seite an.",
+    lPlateObj: "Bett-Objekt", lMountFace: "Montageseite",
+    lConvClip: "KYZ V2 Federclip verwenden (werkzeuglos entnehmbar)", btnConvertPlate: "🔄 Bett-Modell umwandeln (.stl)",
+    bLblTitle: "🏷️ Mehrfarbige .3MF-Wandetiketten (AMS / ACE Pro)", lWlTexts: "Etiketten (kommagetrennt für Stapeldruck)",
+    lWlIcon: "Werkstatt-Icon", lWlBase: "Basisfarbe", lWlTxt: "Textfarbe", btnGenWallLabels: "🏷️ Mehrfarbige .3MF-Etiketten exportieren",
+    bCalTitle: "Toleranz-Kalibrierleiste & Insert-Abzieher",
+    calDesc: "Drucke zuerst die 5-Stufen-Passleiste (-0,10 bis +0,22 mm) mit Elefantenfuß-Fase vor der kompletten Wand.",
+    lCalClr: "Standard-Passspiel (mm)", lCalChf: "Elefantenfuß-Fase (mm)",
+    btnSaveCal: "💾 Speichern", btnGenCalStrip: "📏 Kalibrierleiste (.stl)", btnGenPuller: "🔧 Abzieher (.stl)",
+    fitOk: "✅ Passt auf aktives Druckbett", fitWarn: "⚠️ Überschreitet Druckbett — Auto-Split nutzen!",
+    saved: "💾 Kalibrierung gespeichert!", loadedPlate: "Auf OrcaSlicer-Druckbett geladen!", savedAt: "Gespeichert unter:",
+    noObjs: "(Keine Modelle auf dem Bett)"
+  },
+  fr: {
+    bExpTitle: "📂 Dossier de Destination (.3MF / .STL)", lExpMode: "Mode d\'Export", lExpDir: "Chemin du Dossier Cible", expDirHint: "Les fichiers sont enregistrés directement dans ce dossier (repli sur Téléchargement Instantané si indisponible).", btnSaveExp: "💾 Enregistrer le Dossier", expSaved: "📂 Destination d\'export enregistrée !", 
+    tPanel: "🧱 Panneaux", tConn: "🔗 Connecteurs", tAcc: "🪝 Accessoires", tConv: "🔄 STL→HSW", tLbl: "🏷️ Étiquettes .3MF", tCal: "📏 Calibration",
+    b1Title: "1. Planificateur Mural, Auto-Split & Kit .3MF", oBedHost: "Auto (Imprimante Active)",
+    lBed: "Plateau", lWallW: "Largeur (mm)", lWallH: "Hauteur (mm)",
+    lbPanels: "Panneaux", lbC2: "Conn. 2-Voies", lbC4: "Conn. 4-Voies", lbPla: "PLA Est.",
+    btnApplyAutoSplit: "✂️ Charger Tuile", btnGenWall3mf: "📦 Exporter le Kit Mural Complet (.3MF Multi-Objets)",
+    b2Title: "2. Grille du Panneau & Découpes (Cliquer les cellules)",
+    lCols: "Colonnes (X)", lRows: "Lignes (Y)",
+    lEco: "Mode Economy / Lite (~20% de filament en moins)", lFrame: "Cadre extérieur rectangulaire fermé", lFront: "Marque discrète FRONT ↑ (HSW)",
+    canvasHint: "Cliquez sur une cellule pour créer des découpes (prises, interrupteurs ou murs en L).",
+    btnClearCutouts: "🔄 Réinitialiser", btnGenPanel: "➕ Générer Panneau (.stl)",
+    bConnTitle: "Connecteurs (HSW / openGrid / Multiboard / SKÅDIS), Clips KYZ V2 & Mini-Modules",
+    lPartType: "Type de Pièce", lClr1: "Jeu d'emboîtement (mm)", btnGenConn: "➕ Générer Pièce (.stl)",
+    bAccTitle: "Crochets, Porte-Embouts Magnétique, Passe-Câbles, Gridfinity & SKÅDIS",
+    lAccType: "Accessoire / Pont", lSpan: "Portée / Taille Embout", lDimA: "Long. / Ø Câble / Ø Aimant", lDimB: "Fentes / Embouts / Canaux / GF-X", lClr2: "Jeu (mm)",
+    lLbl45: "Inclure rebord d'étiquette à 45° (Mini Étagère)", btnGenAcc: "➕ Générer Accessoire (.stl)",
+    bConvTitle: "🔄 Convertir Tout STL du Plateau → Accessoire Mural",
+    convDesc: "Sélectionnez un objet 3D sur le plateau d'OrcaSlicer. Le plugin lit le maillage et soude des fiches HSW ou openGrid alignées sur la face choisie.",
+    lPlateObj: "Objet du Plateau", lMountFace: "Face de Montage",
+    lConvClip: "Utiliser Clip Ressort KYZ V2 (retrait sans outil)", btnConvertPlate: "🔄 Convertir Modèle du Plateau (.stl)",
+    bLblTitle: "🏷️ Étiquettes Multicolores .3MF (AMS / ACE Pro)", lWlTexts: "Étiquettes (séparées par virgule pour lot)",
+    lWlIcon: "Icône Atelier", lWlBase: "Couleur Base", lWlTxt: "Couleur Texte", btnGenWallLabels: "🏷️ Exporter Étiquettes Multicolores .3MF (Lot)",
+    bCalTitle: "Règle de Calibration de Jeu & Extracteur d'Inserts",
+    calDesc: "Imprimez la règle à 5 jeux (-0,10 à +0,22 mm) avec chanfrein anti-pied d'éléphant avant votre mur complet.",
+    lCalClr: "Jeu par Défaut (mm)", lCalChf: "Chanfrein Anti-Pied (mm)",
+    btnSaveCal: "💾 Enregistrer", btnGenCalStrip: "📏 Générer Règle (.stl)", btnGenPuller: "🔧 Générer Extracteur (.stl)",
+    fitOk: "✅ Tient sur le plateau actif", fitWarn: "⚠️ Dépasse le plateau — utilisez Auto-Split !",
+    saved: "💾 Calibration enregistrée !", loadedPlate: "Ajouté au plateau OrcaSlicer !", savedAt: "Enregistré dans :",
+    noObjs: "(Aucun modèle sur le plateau)"
+  },
+  it: {
+    bExpTitle: "📂 Cartella di Destinazione (.3MF / .STL)", lExpMode: "Modalità Esportazione", lExpDir: "Percorso Cartella Destinazione", expDirHint: "I file vengono salvati direttamente in questa cartella (torna a Download Istantaneo se non disponibile).", btnSaveExp: "💾 Salva Cartella", expSaved: "📂 Destinazione salvata!", 
+    tPanel: "🧱 Pannelli", tConn: "🔗 Connettori", tAcc: "🪝 Accessori", tConv: "🔄 STL→HSW", tLbl: "🏷️ Etichette .3MF", tCal: "📏 Calibrazione",
+    b1Title: "1. Pianificatore Parete, Auto-Split & Kit .3MF", oBedHost: "Auto (Stampante Attiva)",
+    lBed: "Piatto", lWallW: "Larghezza (mm)", lWallH: "Altezza (mm)",
+    lbPanels: "Pannelli", lbC2: "Conn. 2-Vie", lbC4: "Conn. 4-Vie", lbPla: "PLA St.",
+    btnApplyAutoSplit: "✂️ Carica Modulo", btnGenWall3mf: "📦 Esporta Kit Parete Completo (.3MF Multi-Oggetto)",
+    b2Title: "2. Griglia Pannello & Ritagli (Clicca sulle celle)",
+    lCols: "Colonne (X)", lRows: "Righe (Y)",
+    lEco: "Modalità Economy / Lite (~20% meno filamento)", lFrame: "Cornice esterna rettangolare chiusa", lFront: "Segno discreto FRONT ↑ (HSW)",
+    canvasHint: "Clicca su qualsiasi cella per creare ritagli per prese, interruttori o pareti a L.",
+    btnClearCutouts: "🔄 Ripristina", btnGenPanel: "➕ Genera Pannello (.stl)",
+    bConnTitle: "Connettori (HSW / openGrid / Multiboard / SKÅDIS), Clip KYZ V2 & Mini-Moduli",
+    lPartType: "Tipo di Pezzo", lClr1: "Tolleranza Incastro (mm)", btnGenConn: "➕ Genera Pezzo (.stl)",
+    bAccTitle: "Ganci, Portainserti Magnetico, Fermacavi, Gridfinity & SKÅDIS",
+    lAccType: "Accessorio / Ponte", lSpan: "Campata / Misura Bit", lDimA: "Lungh. / Ø Cavo / Ø Magnete", lDimB: "Slot / Bit / Canali / GF-X", lClr2: "Tolleranza (mm)",
+    lLbl45: "Includi bordo etichetta a 45° (Mini Mensola)", btnGenAcc: "➕ Genera Accessorio (.stl)",
+    bConvTitle: "🔄 Converti Qualsiasi STL sul Piatto → Accessorio Parete",
+    convDesc: "Seleziona un oggetto 3D sul piatto di OrcaSlicer. Il plugin legge la mesh e salda perni HSW o openGrid allineati sulla faccia scelta.",
+    lPlateObj: "Oggetto sul Piatto", lMountFace: "Faccia di Montaggio",
+    lConvClip: "Usa Clip a Molla KYZ V2 (rimozione senza attrezzi)", btnConvertPlate: "🔄 Converti Modello del Piatto (.stl)",
+    bLblTitle: "🏷️ Etichette Multicolore .3MF (AMS / ACE Pro)", lWlTexts: "Etichette (separate da virgola per lotto)",
+    lWlIcon: "Icona Officina", lWlBase: "Colore Base", lWlTxt: "Colore Testo", btnGenWallLabels: "🏷️ Esporta Etichette Multicolore .3MF (Lotto)",
+    bCalTitle: "Barra di Calibrazione Tolleranza & Estrattore Inserti",
+    calDesc: "Stampa la barra a 5 tolleranze (-0,10 a +0,22 mm) con smusso anti-zampa d'elefante prima della parete completa.",
+    lCalClr: "Tolleranza Predefinita (mm)", lCalChf: "Smusso Anti-Zampa (mm)",
+    btnSaveCal: "💾 Salva", btnGenCalStrip: "📏 Genera Barra (.stl)", btnGenPuller: "🔧 Genera Estrattore (.stl)",
+    fitOk: "✅ Entra nel piatto attivo", fitWarn: "⚠️ Supera il piatto attivo — usa Auto-Split!",
+    saved: "💾 Calibrazione salvata!", loadedPlate: "Aggiunto al piatto di OrcaSlicer!", savedAt: "Salvato in:",
+    noObjs: "(Nessun modello sul piatto)"
+  },
+  zh_CN: {
+    bExpTitle: "📂 导出目标文件夹 (.3MF / .STL)", lExpMode: "导出模式", lExpDir: "自定义文件夹路径", expDirHint: "文件将直接保存到此文件夹（若不可用则自动回退为即时下载）。", btnSaveExp: "💾 保存导出路径", expSaved: "📂 导出路径已保存！", 
+    tPanel: "🧱 面板", tConn: "🔗 连接件", tAcc: "🪝 配件", tConv: "🔄 STL→HSW", tLbl: "🏷️ .3MF 标签", tCal: "📏 校准",
+    b1Title: "1. 墙面规划、自动分块与 .3MF 整套工程", oBedHost: "自动（当前打印机）",
+    lBed: "打印平台", lWallW: "宽度 (mm)", lWallH: "高度 (mm)",
+    lbPanels: "面板数", lbC2: "2向连接", lbC4: "4向连接", lbPla: "预估PLA",
+    btnApplyAutoSplit: "✂️ 载入分块", btnGenWall3mf: "📦 导出完整墙面套件（多对象 .3MF）",
+    b2Title: "2. 面板网格与避让挖空（点击网格单元）",
+    lCols: "列数 (X)", lRows: "行数 (Y)",
+    lEco: "节能 / 轻量模式（省约20%耗材）", lFrame: "封闭矩形外框", lFront: "细微 FRONT ↑ 朝向标记 (HSW)",
+    canvasHint: "点击任意单元格以避让插座、开关或制作 L 型墙面。",
+    btnClearCutouts: "🔄 重置", btnGenPanel: "➕ 生成面板 (.stl)",
+    bConnTitle: "连接件 (HSW / openGrid / Multiboard / SKÅDIS)、KYZ V2 弹性卡扣与迷你模块",
+    lPartType: "零件类型", lClr1: "配合间隙 (mm)", btnGenConn: "➕ 生成零件 (.stl)",
+    bAccTitle: "挂钩、磁吸批头座、理线夹、Gridfinity 与 SKÅDIS 配件",
+    lAccType: "配件 / 桥接件", lSpan: "跨度 / 批头规格", lDimA: "长度 / 线径 / 磁铁直径", lDimB: "槽位 / 批头数 / 线槽 / GF-X", lClr2: "间隙 (mm)",
+    lLbl45: "包含 45° 标签斜边（迷你置物架）", btnGenAcc: "➕ 生成配件 (.stl)",
+    bConvTitle: "🔄 将平台上任意 STL 转换为墙面配件",
+    convDesc: "选择 OrcaSlicer 打印平台上的任意 3D 模型，插件会自动读取网格并在选定面焊接对齐的 HSW 或 openGrid 安装插头。",
+    lPlateObj: "平台对象", lMountFace: "安装面",
+    lConvClip: "使用 KYZ V2 弹性卡扣（免工具轻松拆卸）", btnConvertPlate: "🔄 转换平台模型 (.stl)",
+    bLblTitle: "🏷️ 多色 .3MF 墙面标签（AMS / ACE Pro）", lWlTexts: "标签文本（逗号分隔批量生成）",
+    lWlIcon: "工坊图标", lWlBase: "底色", lWlTxt: "文字色", btnGenWallLabels: "🏷️ 导出多色 .3MF 批量标签",
+    bCalTitle: "公差校准条与插件拔出工具",
+    calDesc: "在打印整面墙之前，先打印含防象脚倒角的 5 档间隙校准条（-0.10 至 +0.22 mm）。",
+    lCalClr: "默认保存间隙 (mm)", lCalChf: "防象脚倒角 (mm)",
+    btnSaveCal: "💾 保存", btnGenCalStrip: "📏 生成校准条 (.stl)", btnGenPuller: "🔧 生成拔出工具 (.stl)",
+    fitOk: "✅ 适合当前打印平台", fitWarn: "⚠️ 超出打印平台 — 请使用自动分块！",
+    saved: "💾 校准已保存！", loadedPlate: "已加载到 OrcaSlicer 平台！", savedAt: "保存位置：",
+    noObjs: "（平台上无模型）"
+  },
+  ja: {
+    bExpTitle: "📂 出力先フォルダ (.3MF / .STL)", lExpMode: "出力モード", lExpDir: "保存先フォルダパス", expDirHint: "ファイルはこのフォルダに直接保存されます（利用不可時は即時ダウンロードに自動切替）。", btnSaveExp: "💾 保存先を保存", expSaved: "📂 出力先を保存しました！", 
+    tPanel: "🧱 パネル", tConn: "🔗 コネクタ", tAcc: "🪝 アクセサリ", tConv: "🔄 STL→HSW", tLbl: "🏷️ .3MFラベル", tCal: "📏 校正",
+    b1Title: "1. ウォール設計・自動分割・.3MF一括キット", oBedHost: "自動（使用中プリンタ）",
+    lBed: "ビルドプレート", lWallW: "幅 (mm)", lWallH: "高さ (mm)",
+    lbPanels: "パネル", lbC2: "2方向接続", lbC4: "4方向接続", lbPla: "推定PLA",
+    btnApplyAutoSplit: "✂️ タイル読込", btnGenWall3mf: "📦 ウォール一括キット出力 (.3MFマルチオブジェクト)",
+    b2Title: "2. パネルグリッド＆切り欠き（セルをクリック）",
+    lCols: "列 (X)", lRows: "行 (Y)",
+    lEco: "エコ / 軽量モード（フィラメント約20%削減）", lFrame: "閉じた長方形外枠", lFront: "控えめな FRONT ↑ 向き表示 (HSW)",
+    canvasHint: "セルをクリックしてコンセント・スイッチ避けやL字壁を作成できます。",
+    btnClearCutouts: "🔄 リセット", btnGenPanel: "➕ パネル生成 (.stl)",
+    bConnTitle: "コネクタ (HSW / openGrid / Multiboard / SKÅDIS)・KYZ V2クリップ・ミニモジュール",
+    lPartType: "パーツ種類", lClr1: "はめ合いクリアランス (mm)", btnGenConn: "➕ パーツ生成 (.stl)",
+    bAccTitle: "フック・マグネットビットホルダー・ケーブルクリップ・Gridfinity・SKÅDIS",
+    lAccType: "アクセサリ / アダプタ", lSpan: "スパン / ビットサイズ", lDimA: "長さ / ケーブル径 / 磁石径", lDimB: "スロット / ビット数 / 溝 / GF-X", lClr2: "クリアランス (mm)",
+    lLbl45: "45°ラベルリップを追加（ミニシェルフ）", btnGenAcc: "➕ アクセサリ生成 (.stl)",
+    bConvTitle: "🔄 プレート上のSTLをウォールアクセサリへ変換",
+    convDesc: "OrcaSlicerのプレート上にある3Dオブジェクトを選択すると、メッシュを読み取り選択面にHSW/openGridプラグを自動結合します。",
+    lPlateObj: "プレート上のオブジェクト", lMountFace: "取付面",
+    lConvClip: "KYZ V2スプリングクリップを使用（工具不要で脱着）", btnConvertPlate: "🔄 プレートモデル変換 (.stl)",
+    bLblTitle: "🏷️ マルチカラー .3MFラベル（AMS / ACE Pro）", lWlTexts: "ラベル文字（カンマ区切りで一括作成）",
+    lWlIcon: "工房アイコン", lWlBase: "ベース色", lWlTxt: "文字色", btnGenWallLabels: "🏷️ マルチカラー .3MFラベル一括出力",
+    bCalTitle: "クリアランス校正バー＆インサート引抜き工具",
+    calDesc: "本印刷の前に、象足防止面取り付き5段階クリアランス校正バー（-0.10〜+0.22 mm）をテスト印刷してください。",
+    lCalClr: "保存済み標準クリアランス (mm)", lCalChf: "象足防止面取り (mm)",
+    btnSaveCal: "💾 保存", btnGenCalStrip: "📏 校正バー生成 (.stl)", btnGenPuller: "🔧 引抜き工具生成 (.stl)",
+    fitOk: "✅ ビルドプレートに収まります", fitWarn: "⚠️ プレート超過 — 自動分割を使用してください！",
+    saved: "💾 校正値を保存しました！", loadedPlate: "OrcaSlicerプレートに追加しました！", savedAt: "保存先:",
+    noObjs: "（プレート上にモデルなし）"
   }
 };
 
@@ -2212,6 +2559,12 @@ function resolveLang(raw) {
   const s = String(raw || "auto").trim().toLowerCase().replace("-", "_");
   if (!s || s === "auto") return resolveLang(INIT_STATE.app_lang || navigator.language || "en");
   if (s.startsWith("pt") || s.includes("portug")) return "pt_BR";
+  if (s.startsWith("es")) return "es";
+  if (s.startsWith("de")) return "de";
+  if (s.startsWith("fr")) return "fr";
+  if (s.startsWith("it")) return "it";
+  if (s.startsWith("zh")) return "zh_CN";
+  if (s.startsWith("ja")) return "ja";
   return "en";
 }
 
@@ -2225,6 +2578,7 @@ let lastAutoPlan = null;
 
 const I18N_OPTIONS = {
   pt_BR: {
+    exportModeSel: { "download": "⬇️ Download Instantâneo (Padrão · Sem Pop-ups)", "custom_dir": "📁 Salvar Direto em Pasta Personalizada" },
     connType: {
       "2way": "Conector 2-Vias (Entre Painéis)", "4way": "Conector 4-Vias (Junção)", "1way": "Conector 1-Via (Âncora)",
       "screw_m3": "Suporte Parede Parafuso M3 (HSW)", "screw_m4": "Suporte Parede Parafuso M4 (HSW)",
@@ -2245,6 +2599,7 @@ const I18N_OPTIONS = {
     mountFaceSel: { "back_y": "Traseira (-Y → Parede)", "bottom_z": "Base (-Z → Parede)" }
   },
   en: {
+    exportModeSel: { "download": "⬇️ Instant Download (Default · Zero Pop-ups)", "custom_dir": "📁 Save Directly to Custom Folder" },
     connType: {
       "2way": "2-Way Connector (Between Panels)", "4way": "4-Way Connector (Junction)", "1way": "1-Way Connector (Anchor)",
       "screw_m3": "Wall Mount M3 Screw (HSW)", "screw_m4": "Wall Mount M4 Screw (HSW)",
@@ -2263,11 +2618,137 @@ const I18N_OPTIONS = {
       "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
     },
     mountFaceSel: { "back_y": "Back Face (-Y → Wall)", "bottom_z": "Bottom Face (-Z → Wall)" }
+  },
+  es: {
+    exportModeSel: { "download": "⬇️ Descarga Instantánea (Predeterminado)", "custom_dir": "📁 Guardar en Carpeta Personalizada" },
+    connType: {
+      "2way": "Conector 2-Vías (Entre Paneles)", "4way": "Conector 4-Vías (Unión)", "1way": "Conector 1-Vía (Anclaje)",
+      "screw_m3": "Soporte Pared Tornillo M3 (HSW)", "screw_m4": "Soporte Pared Tornillo M4 (HSW)",
+      "clip_hex": "Clip Resorte KYZ V2 (Base Hex)", "clip_rect": "Clip Resorte KYZ V2 (Base Rect.)",
+      "mini_1u": "Mini-Módulo 1U (Agujero 13,4mm)", "mini_2u": "Mini-Módulo 2U (Agujero 13,4mm)"
+    },
+    accType: {
+      "empty_insert": "Insert Vacío (20mm → 13,4mm)", "hook_single": "Gancho Simple (Multi-Hex)",
+      "hook_double": "Gancho Doble (Multi-Hex)", "tool_holder": "Portaherramientas / Alicates",
+      "mag_bits": "Portapuntas Hex + Imanes Neodimio", "cable_clip": "Organizador Pasacables Snap-In",
+      "mini_shelf": "Mini Estante + Etiqueta 45°", "gridfinity_shelf": "Estante Gridfinity-on-HSW (42mm)",
+      "skadis_adapter": "Adaptador HSW ↔ IKEA SKÅDIS (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / Puntas 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Puntas 4mm Precisión",
+      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Trasera (-Y → Pared)", "bottom_z": "Base (-Z → Pared)" }
+  },
+  de: {
+    exportModeSel: { "download": "⬇️ Sofort-Download (Standard · Keine Pop-ups)", "custom_dir": "📁 Direkt in eigenen Ordner speichern" },
+    connType: {
+      "2way": "2-Wege-Verbinder (Zwischen Paneelen)", "4way": "4-Wege-Verbinder (Kreuzung)", "1way": "1-Weg-Verbinder (Anker)",
+      "screw_m3": "Wandhalter M3-Schraube (HSW)", "screw_m4": "Wandhalter M4-Schraube (HSW)",
+      "clip_hex": "KYZ V2 Federclip (Hex-Basis)", "clip_rect": "KYZ V2 Federclip (Rechteck-Basis)",
+      "mini_1u": "Mini-Modul 1U (13,4mm Loch)", "mini_2u": "Mini-Modul 2U (13,4mm Loch)"
+    },
+    accType: {
+      "empty_insert": "Leerer Einsatz (20mm → 13,4mm)", "hook_single": "Einzelhaken (Multi-Hex)",
+      "hook_double": "Doppelhaken (Multi-Hex)", "tool_holder": "Werkzeug- / Zangenhalter",
+      "mag_bits": "Magnet-Bithalter + Neodym", "cable_clip": "Snap-In Kabelhalter",
+      "mini_shelf": "Mini-Regal + 45°-Etikettenlippe", "gridfinity_shelf": "Gridfinity-on-HSW Regal (42mm)",
+      "skadis_adapter": "HSW ↔ IKEA SKÅDIS Adapter (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / 1/4\"-Bits (6.35mm)", "2v": "2 Hex Vert. / 4mm Präzisions-Bits",
+      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Rückseite (-Y → Wand)", "bottom_z": "Unterseite (-Z → Wand)" }
+  },
+  fr: {
+    exportModeSel: { "download": "⬇️ Téléchargement Instantané (Par défaut)", "custom_dir": "📁 Enregistrer dans un Dossier Personnalisé" },
+    connType: {
+      "2way": "Connecteur 2-Voies (Entre Panneaux)", "4way": "Connecteur 4-Voies (Jonction)", "1way": "Connecteur 1-Voie (Ancre)",
+      "screw_m3": "Support Mural Vis M3 (HSW)", "screw_m4": "Support Mural Vis M4 (HSW)",
+      "clip_hex": "Clip Ressort KYZ V2 (Base Hex)", "clip_rect": "Clip Ressort KYZ V2 (Base Rect.)",
+      "mini_1u": "Mini-Module 1U (Trou 13,4mm)", "mini_2u": "Mini-Module 2U (Trou 13,4mm)"
+    },
+    accType: {
+      "empty_insert": "Insert Vide (20mm → 13,4mm)", "hook_single": "Crochet Simple (Multi-Hex)",
+      "hook_double": "Crochet Double (Multi-Hex)", "tool_holder": "Porte-Outils / Pinces",
+      "mag_bits": "Porte-Embouts Hex + Aimants Néodyme", "cable_clip": "Organiseur Passe-Câbles Snap-In",
+      "mini_shelf": "Mini Étagère + Rebord 45°", "gridfinity_shelf": "Étagère Gridfinity-on-HSW (42mm)",
+      "skadis_adapter": "Adaptateur HSW ↔ IKEA SKÅDIS (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / Embouts 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Embouts 4mm Précision",
+      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Face Arrière (-Y → Mur)", "bottom_z": "Face Inférieure (-Z → Mur)" }
+  },
+  it: {
+    exportModeSel: { "download": "⬇️ Download Istantaneo (Predefinito)", "custom_dir": "📁 Salva in Cartella Personalizzata" },
+    connType: {
+      "2way": "Connettore 2-Vie (Tra Pannelli)", "4way": "Connettore 4-Vie (Giunzione)", "1way": "Connettore 1-Via (Ancora)",
+      "screw_m3": "Supporto Parete Vite M3 (HSW)", "screw_m4": "Supporto Parete Vite M4 (HSW)",
+      "clip_hex": "Clip Molla KYZ V2 (Base Hex)", "clip_rect": "Clip Molla KYZ V2 (Base Ret.)",
+      "mini_1u": "Mini-Modulo 1U (Foro 13,4mm)", "mini_2u": "Mini-Modulo 2U (Foro 13,4mm)"
+    },
+    accType: {
+      "empty_insert": "Inserto Vuoto (20mm → 13,4mm)", "hook_single": "Gancio Singolo (Multi-Hex)",
+      "hook_double": "Gancio Doppio (Multi-Hex)", "tool_holder": "Portautensili / Pinze",
+      "mag_bits": "Portainserti Hex + Magneti Neodimio", "cable_clip": "Fermacavi Snap-In",
+      "mini_shelf": "Mini Mensola + Etichetta 45°", "gridfinity_shelf": "Mensola Gridfinity-on-HSW (42mm)",
+      "skadis_adapter": "Adattatore HSW ↔ IKEA SKÅDIS (40mm)"
+    },
+    accSpan: {
+      "1": "1 Hex / Bit 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Bit 4mm Precisione",
+      "2h": "2 Hex Orizz. (40.88 mm)", "3h": "3 Hex Orizz. (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "Retro (-Y → Parete)", "bottom_z": "Base (-Z → Parete)" }
+  },
+  zh_CN: {
+    exportModeSel: { "download": "⬇️ 即时下载（默认 · 无弹窗）", "custom_dir": "📁 直接保存到自定义文件夹" },
+    connType: {
+      "2way": "2向连接件（面板拼接）", "4way": "4向连接件（十字拼接）", "1way": "1向连接件（锚点）",
+      "screw_m3": "M3 螺丝墙面固定座 (HSW)", "screw_m4": "M4 螺丝墙面固定座 (HSW)",
+      "clip_hex": "KYZ V2 弹性卡扣（六角底）", "clip_rect": "KYZ V2 弹性卡扣（矩形底）",
+      "mini_1u": "1U 迷你模块（13.4mm 孔）", "mini_2u": "2U 迷你模块（13.4mm 孔）"
+    },
+    accType: {
+      "empty_insert": "空插件（20mm → 13.4mm）", "hook_single": "单挂钩（多六角）",
+      "hook_double": "双挂钩（多六角）", "tool_holder": "工具 / 钳子挂架",
+      "mag_bits": "磁吸六角批头座 + 钕磁铁", "cable_clip": "卡扣式理线夹",
+      "mini_shelf": "迷你置物架 + 45° 标签边", "gridfinity_shelf": "Gridfinity-on-HSW 置物架 (42mm)",
+      "skadis_adapter": "HSW ↔ 宜家 SKÅDIS 转接件 (40mm)"
+    },
+    accSpan: {
+      "1": "1六角 / 1/4\" 批头 (6.35mm)", "2v": "2竖六角 / 4mm 精密批头",
+      "2h": "2横六角 (40.88 mm)", "3h": "3横六角 (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "背面 (-Y → 墙面)", "bottom_z": "底面 (-Z → 墙面)" }
+  },
+  ja: {
+    exportModeSel: { "download": "⬇️ 即時ダウンロード（標準・ポップアップなし）", "custom_dir": "📁 指定フォルダへ直接保存" },
+    connType: {
+      "2way": "2方向コネクタ（パネル連結）", "4way": "4方向コネクタ（十字連結）", "1way": "1方向コネクタ（アンカー）",
+      "screw_m3": "M3ネジ壁掛けマウント (HSW)", "screw_m4": "M4ネジ壁掛けマウント (HSW)",
+      "clip_hex": "KYZ V2スプリングクリップ（六角）", "clip_rect": "KYZ V2スプリングクリップ（長方形）",
+      "mini_1u": "ミニモジュール 1U（13.4mm穴）", "mini_2u": "ミニモジュール 2U（13.4mm穴）"
+    },
+    accType: {
+      "empty_insert": "空インサート（20mm → 13.4mm）", "hook_single": "シングルフック（マルチ六角）",
+      "hook_double": "ダブルフック（マルチ六角）", "tool_holder": "工具 / ペンチホルダー",
+      "mag_bits": "マグネットビットホルダー + ネオジム", "cable_clip": "スナップイン ケーブルクリップ",
+      "mini_shelf": "ミニシェルフ + 45°ラベルリップ", "gridfinity_shelf": "Gridfinity-on-HSW 棚 (42mm)",
+      "skadis_adapter": "HSW ↔ IKEA SKÅDIS アダプタ (40mm)"
+    },
+    accSpan: {
+      "1": "1六角 / 1/4\"ビット (6.35mm)", "2v": "縦2六角 / 4mm精密ビット",
+      "2h": "横2六角 (40.88 mm)", "3h": "横3六角 (81.76 mm)"
+    },
+    mountFaceSel: { "back_y": "背面 (-Y → 壁面)", "bottom_z": "底面 (-Z → 壁面)" }
   }
 };
 
 function applyLang(code) {
-  curLang = (code === "pt_BR") ? "pt_BR" : "en";
+  curLang = resolveLang(code);
   document.getElementById("uiLangSel").value = curLang;
   const d = I18N[curLang] || I18N.en;
   for (const [id, text] of Object.entries(d)) {
@@ -2340,6 +2821,14 @@ function showStatus(msg) {
   box.textContent = msg;
 }
 function postHost(payload) {
+  try {
+    if (payload && (payload.type === "generate_stl" || payload.type === "generate_wall_3mf" || payload.type === "generate_labels_3mf" || payload.type === "convert_plate_object")) {
+      const _es = document.getElementById("exportModeSel");
+      const _ed = document.getElementById("customExportDir");
+      if (_es && !payload.export_mode) payload.export_mode = _es.value;
+      if (_ed && !payload.custom_export_dir) payload.custom_export_dir = _ed.value.trim();
+    }
+  } catch (e) {}
   if (window.orca && typeof window.orca.postMessage === "function") window.orca.postMessage(payload);
 }
 function getSelectedBed() {
@@ -2714,7 +3203,7 @@ if (window.orca && typeof window.orca.onMessage === "function") {
       const info = "✅ " + msg.filename + detail;
       if (msg.loaded_on_plate) showStatus(info + " — " + d.loadedPlate);
       else {
-        showStatus(info + " — " + d.savedAt + " " + msg.file_path);
+        showStatus(msg.file_path ? (info + " — " + d.savedAt + " " + msg.file_path) : info);
         if (msg.file_b64) triggerDownload(msg.filename, msg.file_b64);
       }
     } else if (msg.type === "config_saved") {
@@ -2724,6 +3213,43 @@ if (window.orca && typeof window.orca.onMessage === "function") {
     }
   });
 }
+
+function syncExportModeUI() {
+  const sel = document.getElementById("exportModeSel");
+  const wrap = document.getElementById("customExportDirWrap");
+  if (sel && wrap) wrap.style.display = (sel.value === "custom_dir") ? "block" : "none";
+}
+function saveExportSettings(showMsg) {
+  const sel = document.getElementById("exportModeSel");
+  const inp = document.getElementById("customExportDir");
+  const mode = sel ? sel.value : "download";
+  const dir = inp ? inp.value.trim() : "";
+  try {
+    localStorage.setItem("hsw_export_mode", mode);
+    localStorage.setItem("hsw_export_dir", dir);
+  } catch (e) {}
+  postHost({ type: "save_config", export_mode: mode, custom_export_dir: dir });
+  if (showMsg) {
+    const d = I18N[curLang] || I18N.en;
+    showStatus(d.expSaved || "📂 Export destination saved!");
+  }
+}
+(function initExportSettings() {
+  const sel = document.getElementById("exportModeSel");
+  const inp = document.getElementById("customExportDir");
+  if (!sel || !inp) return;
+  let lsMode = "", lsDir = "";
+  try {
+    lsMode = localStorage.getItem("hsw_export_mode") || "";
+    lsDir = localStorage.getItem("hsw_export_dir") || "";
+  } catch (e) {}
+  sel.value = (INIT_STATE.export_mode && INIT_STATE.export_mode !== "download") ? INIT_STATE.export_mode : (lsMode || INIT_STATE.export_mode || "download");
+  inp.value = INIT_STATE.custom_export_dir || lsDir || "";
+  syncExportModeUI();
+  sel.addEventListener("change", () => { syncExportModeUI(); saveExportSettings(false); });
+  const btn = document.getElementById("btnSaveExp");
+  if (btn) btn.addEventListener("click", () => saveExportSettings(true));
+})();
 
 applyLang(curLang);
 applyHostBedInfo(INIT_STATE);
@@ -2765,6 +3291,8 @@ class HSWStudioController:
             "plate_objects": bed["plate_objects"],
             "wall_system": cfg.get("wall_system", "hsw"),
             "ui_language": cfg.get("ui_language", "auto"),
+            "export_mode": cfg.get("export_mode", "download"),
+            "custom_export_dir": cfg.get("custom_export_dir", ""),
             "clearance_mm": cfg.get("clearance_mm", 0.10),
             "anti_elephant_chamfer": cfg.get("anti_elephant_chamfer", 0.40),
             "economy_mode": bool(cfg.get("economy_mode", False)),
@@ -2848,7 +3376,7 @@ class HSWStudioController:
                 )
                 post_fn({"type": "wall_plan", "plan": plan})
             elif msg_type == "save_config":
-                upd = {k: data[k] for k in ("clearance_mm", "anti_elephant_chamfer", "economy_mode", "wall_system", "ui_language", "ui_access_mode") if k in data}
+                upd = {k: data[k] for k in ("clearance_mm", "anti_elephant_chamfer", "economy_mode", "wall_system", "ui_language", "ui_access_mode", "export_mode", "custom_export_dir") if k in data}
                 saved = HSWConfigStore.save(upd, cap=cap)
                 post_fn({"type": "config_saved", "clearance_mm": saved["clearance_mm"]})
             elif msg_type == "generate_3mf_kit":
@@ -2865,13 +3393,14 @@ class HSWStudioController:
                     anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
                 )
                 fname = f"{ws}_wall_kit_{int(data.get('wall_w_mm', 500))}x{int(data.get('wall_h_mm', 350))}.3mf"
+                saved_path, b64_data, _ = _deliver_export_bytes(fname, raw_3mf, data)
                 post_fn({
                     "type": "file_ready",
                     "filename": fname,
-                    "file_path": "",
+                    "file_path": saved_path,
                     "loaded_on_plate": False,
                     "object_count": meta["object_count"],
-                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if len(raw_3mf) < 8 * 1024 * 1024 else "",
+                    "file_b64": b64_data,
                 })
             elif msg_type == "generate_labels_3mf":
                 ws = str(data.get("wall_system", "hsw"))
@@ -2885,13 +3414,14 @@ class HSWStudioController:
                     anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
                 )
                 fname = f"{ws}_wall_labels_{meta['count']}x.3mf"
+                saved_path, b64_data, _ = _deliver_export_bytes(fname, raw_3mf, data)
                 post_fn({
                     "type": "file_ready",
                     "filename": fname,
-                    "file_path": "",
+                    "file_path": saved_path,
                     "loaded_on_plate": False,
                     "object_count": meta["count"],
-                    "file_b64": base64.b64encode(raw_3mf).decode("ascii") if len(raw_3mf) < 8 * 1024 * 1024 else "",
+                    "file_b64": b64_data,
                 })
             elif msg_type == "convert_plate_object":
                 ws = str(data.get("wall_system", "hsw"))
@@ -2907,10 +3437,11 @@ class HSWStudioController:
                 safe_nm = re.sub(r"[^a-zA-Z0-9_-]+", "_", obj_name)[:32] or "model"
                 fname = f"{safe_nm}_{ws}_mount.stl"
                 stl_bytes = mb.to_binary_stl_bytes(f"Orca HSW Studio v{PLUGIN_VERSION} - {fname}")
+                saved_path, b64_data, _ = _deliver_export_bytes(fname, stl_bytes, data)
                 post_fn({
-                    "type": "stl_ready", "filename": fname, "file_path": "",
+                    "type": "stl_ready", "filename": fname, "file_path": saved_path,
                     "loaded_on_plate": False, "metrics": mb.metrics(),
-                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if len(stl_bytes) < 8 * 1024 * 1024 else "",
+                    "file_b64": b64_data,
                 })
             elif msg_type == "generate_stl":
                 part = str(data.get("part", "panel")).strip()
@@ -2977,10 +3508,11 @@ class HSWStudioController:
                     raise ValueError(f"Unknown part type: {part}")
 
                 stl_bytes = mb.to_binary_stl_bytes(f"Orca HSW Studio v{PLUGIN_VERSION} - {fname}")
+                saved_path, b64_data, _ = _deliver_export_bytes(fname, stl_bytes, data)
                 post_fn({
-                    "type": "stl_ready", "filename": fname, "file_path": "",
+                    "type": "stl_ready", "filename": fname, "file_path": saved_path,
                     "loaded_on_plate": False, "metrics": mb.metrics(),
-                    "file_b64": base64.b64encode(stl_bytes).decode("ascii") if len(stl_bytes) < 8 * 1024 * 1024 else "",
+                    "file_b64": b64_data,
                 })
         except Exception as exc:
             post_fn({"type": "error", "message": str(exc)})
@@ -2990,6 +3522,27 @@ _PagesBase = getattr(getattr(orca, "pages", None), "PagesPluginCapabilityBase", 
 _ScriptBase = getattr(getattr(orca, "script", None), "ScriptPluginCapabilityBase", object) if orca else object
 _PluginBase = getattr(orca, "base", object) if orca else object
 
+
+
+def _deliver_export_bytes(fname: str, raw: bytes, data: Dict[str, Any]) -> Tuple[str, str, bool]:
+    """Save to custom folder if configured, otherwise return base64 for instant download."""
+    cfg = HSWConfigStore._cache
+    req_mode = str(data.get("export_mode") or "").strip().lower()
+    req_dir = str(data.get("custom_export_dir") or "").strip()
+    export_mode = req_mode if req_mode in ("download", "custom_dir") else str(cfg.get("export_mode", "download") or "download").strip().lower()
+    custom_dir = req_dir if req_dir else str(cfg.get("custom_export_dir", "") or "").strip()
+    if export_mode == "custom_dir" and custom_dir:
+        try:
+            target_dir = os.path.expanduser(custom_dir)
+            os.makedirs(target_dir, exist_ok=True)
+            target_path = os.path.join(target_dir, fname)
+            with open(target_path, "wb") as fh:
+                fh.write(raw)
+            return target_path, "", True
+        except Exception:
+            pass
+    b64 = base64.b64encode(raw).decode("ascii") if len(raw) < 8 * 1024 * 1024 else ""
+    return "", b64, False
 
 class OrcaHSWPageCapability(_PagesBase):
     def get_name(self) -> str:
