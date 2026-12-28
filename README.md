@@ -1,4 +1,4 @@
-# 🧱 Orca Honeycomb Storage Wall (HSW) Studio — v2.3.1
+# 🧱 Orca Honeycomb Storage Wall (HSW) Studio — v2.4.0
 
 > **100% Offline · Pure Python + NumPy + built-in MaxRects-BSSF (No OpenSCAD) · HSW (23.6 mm) + openGrid (28 mm) + Multiboard (25 mm) + IKEA SKÅDIS (40 mm) · Multicolor `.3MF` Wall Labels (AMS / ACE Pro) · EN & PT-BR · Adaptive Light & Dark Mode**
 
@@ -12,7 +12,13 @@ Design complete modular workshop walls and custom accessories directly inside Or
 2. Open the top-left **Menu (☰) → Plugins** and **tick the checkbox** next to **Orca Honeycomb Storage Wall (HSW) Studio**.
 3. Open **🧱 HSW Studio** from the **Side Panel** (or top tab, configurable in **Plugins → Configure**).
 
-## 🚀 What's New in v2.3.1
+## 🚀 What's New in v2.4.0
+
+- **🔩 Official RostaP Pointy-Top HSW & Hollow Connectors:** True pointy-top hex grid (`23.6 mm` horizontal / `40.88 mm` vertical), beveled retention lip, hollow `13.4 mm`-bore 1/2/4-way connectors, and true pass-through countersunk `M3`/`M4` screw mounts.
+- **🧰 Support-Free Wall Accessories & Face-Down Labels:** All shelves, hooks, tool racks, bit holders, and cable organizers now use perpendicular rear dovetail rails + matching hollow wall plugs printed flat on `Z=0`; multicolor wall labels print face-down with real rising wall plugs.
+- **✅ Upgraded openGrid, Multiboard & IKEA SKÅDIS:** Hollow snap connectors, Multiboard corner peg holes, and true rounded `5×15 mm` SKÅDIS slots with flat-printed dual-hook clips.
+
+### Previous Highlights
 
 - **⚡ Zero-Popup Direct Exports:** Streams `.3MF` and `.STL` files directly without temporary disk writes or OS permission dialogs.
 - **🎨 Adaptive Auto Light & Dark Theme:** Crisp high-contrast Light and Dark themes that follow OrcaSlicer automatically, plus a manual theme toggle.

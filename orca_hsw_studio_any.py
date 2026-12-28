@@ -5,10 +5,10 @@
 # name = "Orca Honeycomb Storage Wall (HSW) Studio"
 # description = "100% offline 4-system wall storage studio for OrcaSlicer 2.5+ (NumPy-only): HSW (23.6mm), openGrid (28mm), Multiboard (25mm) & IKEA SKADIS (40mm) with Auto-Split .3MF kits, MaxRects plate nesting, STL-to-Wall conversion, multicolor .3MF labels, hooks, shelves & calibration strip."
 # author = "sevenlabs3d"
-# version = "2.3.1"
+# version = "2.4.0"
 # ///
 """
-Orca HSW Studio — v2.3.1 (by sevenlabs3d)
+Orca HSW Studio — v2.4.0 (by sevenlabs3d)
 
 100% Offline 4-System Wall Storage Studio (HSW 23.6mm + openGrid 28mm + Multiboard 25mm + IKEA SKADIS 40mm)
 for OrcaSlicer 2.5+. Powered by pure NumPy (watertight STL & multi-object/multicolor .3MF, strictly Low risk).
@@ -156,20 +156,20 @@ def _builtin_new_packer(rotation: bool = True) -> _MaxRectsPacker:
 
 _rp_new_packer = _builtin_new_packer
 
-PLUGIN_VERSION = "2.3.1"
+PLUGIN_VERSION = "2.4.0"
 PLUGIN_NAME = "Orca Honeycomb Storage Wall (HSW) Studio"
 PLUGIN_AUTHOR = "sevenlabs3d"
 
-# Official RostaP Honeycomb Storage Wall geometric constants (mm)
+# Official RostaP Honeycomb Storage Wall geometric constants (mm) — Pointy-Top Orientation
 HSW_INNER_FLAT = 20.0
 HSW_WALL_STD = 1.8
 HSW_WALL_LITE = 1.4
-HSW_PITCH_Y = 23.6
-HSW_PITCH_X = HSW_PITCH_Y * math.sqrt(3.0) / 2.0  # 20.4382 mm (40.88 mm alternate columns)
+HSW_PITCH_X = 23.6                                # Horizontal center-to-center pitch (adjacent cells)
+HSW_PITCH_Y = HSW_PITCH_X * math.sqrt(3.0) / 2.0  # 20.4382 mm row pitch (40.88 mm vertical every 2 rows)
 HSW_DEPTH_STD = 8.0
 HSW_DEPTH_LITE = 6.4
 HSW_INSERT_INNER_FLAT = 13.4
-HSW_INSERT_OUTER_FLAT = 19.9
+HSW_INSERT_OUTER_FLAT = 19.85                     # 19.75 mm press-fit at default 0.10 mm clearance
 
 # Official openGrid open-source wall system constants (mm)
 OPENGRID_PITCH = 28.0
@@ -185,6 +185,18 @@ SKADIS_PITCH_Y = 20.0
 SKADIS_SLOT_W = 5.0
 SKADIS_SLOT_H = 15.0
 SKADIS_DEPTH = 5.0
+HSW_ROW_PAIR = HSW_PITCH_Y * 2.0
+OVERLAP_EPS = 0.12
+_WALL_SYSTEMS = ("hsw", "opengrid", "multiboard", "skadis")
+
+
+def _norm_ws(value: Any) -> str:
+    s = str(value or "hsw").strip().lower()
+    return s if s in _WALL_SYSTEMS else "hsw"
+
+
+def _safe_fname(stem: str, ext: str) -> str:
+    return (re.sub(r"[^A-Za-z0-9_.-]+", "_", str(stem))[:80] or "part") + "." + ext
 
 GRIDFINITY_PITCH = 42.0
 SKADIS_PITCH = 40.0
@@ -249,13 +261,34 @@ class MeshBuilder:
         center = np.array([cx, cy], dtype=np.float64)
 
         def inset_poly(offset: float) -> Any:
+            """M8: Real bisector-intersection offset (constant chamfer angle)."""
             if offset <= 1e-5:
                 return pts.copy()
-            vecs = pts - center
-            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-            norms = np.where(norms < 1e-6, 1.0, norms)
-            scale = np.maximum(0.25, (norms - offset) / norms)
-            return center + vecs * scale
+            m = len(pts)
+            nx = np.empty(m, dtype=np.float64)
+            ny = np.empty(m, dtype=np.float64)
+            for i in range(m):
+                j = (i + 1) % m
+                dx, dy = float(pts[j, 0] - pts[i, 0]), float(pts[j, 1] - pts[i, 1])
+                ln = math.hypot(dx, dy) or 1.0
+                nx[i], ny[i] = -dy / ln, dx / ln
+            out = np.empty_like(pts, dtype=np.float64)
+            for i in range(m):
+                p_idx = (i - 1) % m
+                a1 = pts[i] + offset * np.array([nx[p_idx], ny[p_idx]])
+                d1 = pts[(p_idx + 1) % m] - pts[p_idx]
+                a2 = pts[i] + offset * np.array([nx[i], ny[i]])
+                d2 = pts[(i + 1) % m] - pts[i]
+                den = float(d1[0] * d2[1] - d1[1] * d2[0])
+                if abs(den) < 1e-9:
+                    out[i] = a2
+                else:
+                    t = float((a2[0] - a1[0]) * d2[1] - (a2[1] - a1[1]) * d2[0]) / den
+                    out[i] = a1 + t * d1
+            delta = out - pts
+            dn = np.linalg.norm(delta, axis=1, keepdims=True)
+            guard = np.where(dn > 3.0 * offset, 3.0 * offset / np.maximum(dn, 1e-9), 1.0)
+            return pts + delta * guard
 
         bc = min(max(0.0, bottom_chamfer), (z1 - z0) * 0.35)
         tc = min(max(0.0, top_chamfer), (z1 - z0) * 0.35)
@@ -346,6 +379,91 @@ class MeshBuilder:
             tris.append([o0b, i0b, i1b])
         self.add_triangles(np.asarray(tris, dtype=np.float32))
 
+    def add_tapered_hollow_ring_prism(
+        self,
+        outer_rings_xy: Sequence[Sequence[Tuple[float, float]]],
+        inner_rings_xy: Sequence[Sequence[Tuple[float, float]]],
+        zs: Sequence[float],
+    ) -> None:
+        """Loft a 100% watertight hollow tube through multiple (outer, inner, z) cross-sections."""
+        m = len(zs)
+        if m < 2 or len(outer_rings_xy) != m or len(inner_rings_xy) != m:
+            return
+        outs = [np.asarray(r, dtype=np.float32) for r in outer_rings_xy]
+        ins = [np.asarray(r, dtype=np.float32) for r in inner_rings_xy]
+        n = len(outs[0])
+        if n < 3 or any(len(r) != n for r in outs) or any(len(r) != n for r in ins):
+            return
+        tris: List[Any] = []
+        # Bottom annular cap (z = zs[0])
+        o_bot, i_bot, zb = outs[0], ins[0], float(zs[0])
+        for i in range(n):
+            j = (i + 1) % n
+            o0 = [o_bot[i, 0], o_bot[i, 1], zb]
+            o1 = [o_bot[j, 0], o_bot[j, 1], zb]
+            i0 = [i_bot[i, 0], i_bot[i, 1], zb]
+            i1 = [i_bot[j, 0], i_bot[j, 1], zb]
+            tris.append([o0, i1, o1])
+            tris.append([o0, i0, i1])
+        # Top annular cap (z = zs[-1])
+        o_top, i_top, zt = outs[-1], ins[-1], float(zs[-1])
+        for i in range(n):
+            j = (i + 1) % n
+            o0 = [o_top[i, 0], o_top[i, 1], zt]
+            o1 = [o_top[j, 0], o_top[j, 1], zt]
+            i0 = [i_top[i, 0], i_top[i, 1], zt]
+            i1 = [i_top[j, 0], i_top[j, 1], zt]
+            tris.append([o0, o1, i1])
+            tris.append([o0, i1, i0])
+        # Side walls between consecutive Z slices
+        for k in range(m - 1):
+            za, zb_s = float(zs[k]), float(zs[k + 1])
+            if zb_s <= za + 1e-6:
+                continue
+            oa, ob = outs[k], outs[k + 1]
+            ia, ib = ins[k], ins[k + 1]
+            for i in range(n):
+                j = (i + 1) % n
+                # Outer wall (outward normal)
+                o0a = [oa[i, 0], oa[i, 1], za]
+                o1a = [oa[j, 0], oa[j, 1], za]
+                o0b = [ob[i, 0], ob[i, 1], zb_s]
+                o1b = [ob[j, 0], ob[j, 1], zb_s]
+                tris.append([o0a, o1a, o1b])
+                tris.append([o0a, o1b, o0b])
+                # Inner wall (inward normal)
+                i0a = [ia[i, 0], ia[i, 1], za]
+                i1a = [ia[j, 0], ia[j, 1], za]
+                i0b = [ib[i, 0], ib[i, 1], zb_s]
+                i1b = [ib[j, 0], ib[j, 1], zb_s]
+                tris.append([i0a, i1b, i1a])
+                tris.append([i0a, i0b, i1b])
+        if tris:
+            self.add_triangles(np.asarray(tris, dtype=np.float32))
+
+    def add_dovetail_rail_z(
+        self,
+        cx: float,
+        y_back: float,
+        z0: float,
+        z1: float,
+        base_w: float = 9.0,
+        tip_w: float = 12.2,
+        depth: float = 3.4,
+    ) -> None:
+        """Vertical 45-deg male dovetail rail extruded along Z (0-deg overhang, protruding in -Y)."""
+        hb = base_w * 0.5
+        ht = tip_w * 0.5
+        poly = [
+            (cx - hb, y_back + 0.4),
+            (cx + hb, y_back + 0.4),
+            (cx + hb, y_back),
+            (cx + ht, y_back - depth),
+            (cx - ht, y_back - depth),
+            (cx - hb, y_back),
+        ]
+        self.add_prism(poly, z0, z1)
+
     def build_array(self) -> Any:
         if not self._chunks:
             return np.zeros((0, 3, 3), dtype=np.float32)
@@ -390,7 +508,45 @@ class MeshBuilder:
             "est_grams_pla": est_g,
         }
 
-    def to_binary_stl_bytes(self, header_label: str = "Orca HSW Studio v2.0.0") -> bytes:
+    def count_fused_components(self, eps: float = 0.05) -> int:
+        """M6: Count connected solid bodies (uniting shells overlapping > eps on all 3 axes)."""
+        boxes: List[Tuple[Any, Any]] = []
+        for ch in self._chunks:
+            if len(ch) == 0:
+                continue
+            p = np.asarray(ch).reshape(-1, 3)
+            boxes.append((p.min(axis=0), p.max(axis=0)))
+        n = len(boxes)
+        if n == 0:
+            return 0
+        parent = list(range(n))
+
+        def find(a: int) -> int:
+            while parent[a] != a:
+                parent[a] = parent[parent[a]]
+                a = parent[a]
+            return a
+
+        for i in range(n):
+            mn_i, mx_i = boxes[i]
+            for j in range(i + 1, n):
+                mn_j, mx_j = boxes[j]
+                ov = np.minimum(mx_i, mx_j) - np.maximum(mn_i, mn_j)
+                if bool(np.all(ov > eps)):
+                    a, b = find(i), find(j)
+                    if a != b:
+                        parent[b] = a
+        return len({find(i) for i in range(n)})
+
+    def fits_bed(self, bed_w: float, bed_h: float, margin: float = 2.0) -> bool:
+        tris = self.build_array()
+        if len(tris) == 0:
+            return False
+        p = tris.reshape(-1, 3)
+        sz = p.max(axis=0) - p.min(axis=0)
+        return bool(sz[0] <= bed_w - margin and sz[1] <= bed_h - margin)
+
+    def to_binary_stl_bytes(self, header_label: str = "Orca HSW Studio v2.4.0") -> bytes:
         tris = self.build_array()
         n = int(len(tris))
         hdr = header_label.encode("ascii", errors="ignore")[:80].ljust(80, b"\x00")
@@ -488,7 +644,8 @@ def export_multi_object_3mf_bytes(named_meshes: Sequence[Tuple[str, MeshBuilder,
 # =============================================================================
 # 2. HSW + openGrid Parametric Geometry Generators (v2.0.0 Full Suite)
 # =============================================================================
-def hex_vertices(cx: float, cy: float, flat_to_flat: float, flat_top: bool = True) -> List[Tuple[float, float]]:
+def hex_vertices(cx: float, cy: float, flat_to_flat: float, flat_top: bool = False) -> List[Tuple[float, float]]:
+    """Regular hexagon vertices in CCW order. Default flat_top=False = Pointy-Top (RostaP HSW standard)."""
     r_circum = flat_to_flat / math.sqrt(3.0)
     offset_deg = 0.0 if flat_top else 30.0
     return [
@@ -503,15 +660,72 @@ def square_vertices(cx: float, cy: float, size: float) -> List[Tuple[float, floa
     return [(cx - h, cy - h), (cx + h, cy - h), (cx + h, cy + h), (cx - h, cy + h)]
 
 
+def rounded_square_vertices(cx: float, cy: float, size: float, radius: float = 1.8) -> List[Tuple[float, float]]:
+    """16-vertex CCW rounded square (4 vertices per corner) to eliminate sharp stress-risers in openGrid."""
+    h = size * 0.5
+    r = min(max(0.2, radius), h * 0.45)
+    pts: List[Tuple[float, float]] = []
+    corners = [
+        (cx + h - r, cy - h + r, -math.pi * 0.5, 0.0),
+        (cx + h - r, cy + h - r, 0.0, math.pi * 0.5),
+        (cx - h + r, cy + h - r, math.pi * 0.5, math.pi),
+        (cx - h + r, cy - h + r, math.pi, math.pi * 1.5),
+    ]
+    for ccx, ccy, a0, a1 in corners:
+        for k in range(4):
+            ang = a0 + (a1 - a0) * k / 3.0
+            pts.append((ccx + r * math.cos(ang), ccy + r * math.sin(ang)))
+    return pts
+
 
 def octagon_vertices(cx: float, cy: float, flat_to_flat: float) -> List[Tuple[float, float]]:
     r = (flat_to_flat * 0.5) / math.cos(math.pi / 8.0)
     return [(cx + r * math.cos(math.pi / 8.0 + k * math.pi / 4.0), cy + r * math.sin(math.pi / 8.0 + k * math.pi / 4.0)) for k in range(8)]
 
 
+def circle_vertices(cx: float, cy: float, diameter: float, n: int = 16) -> List[Tuple[float, float]]:
+    r = diameter * 0.5
+    return [(cx + r * math.cos(2.0 * math.pi * k / n), cy + r * math.sin(2.0 * math.pi * k / n)) for k in range(n)]
+
+
 def rect_vertices(cx: float, cy: float, w: float, h: float) -> List[Tuple[float, float]]:
     hw, hh = w * 0.5, h * 0.5
     return [(cx - hw, cy - hh), (cx + hw, cy - hh), (cx + hw, cy + hh), (cx - hw, cy + hh)]
+
+
+def stadium_and_outer_rect_16(cx: float, cy: float, outer_w: float, outer_h: float, slot_w: float, slot_h: float) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]]]:
+    """Return matching 16-vertex CCW full outer rectangle (covering all 4 corners!) and inner rounded 5x15mm SKADIS stadium slot."""
+    r = min(slot_w * 0.5, slot_h * 0.5 - 0.1)
+    half_straight = max(0.1, slot_h * 0.5 - r)
+    hw, hh = outer_w * 0.5, outer_h * 0.5
+    # 16 evenly spaced points around the full outer rectangle (4 corners + 3 per side)
+    outer: List[Tuple[float, float]] = []
+    # Right edge (bottom-right -> top-right, 4 steps)
+    for k in range(4):
+        outer.append((cx + hw, cy - hh + (2.0 * hh) * k / 4.0))
+    # Top edge (top-right -> top-left, 4 steps)
+    for k in range(4):
+        outer.append((cx + hw - (2.0 * hw) * k / 4.0, cy + hh))
+    # Left edge (top-left -> bottom-left, 4 steps)
+    for k in range(4):
+        outer.append((cx - hw, cy + hh - (2.0 * hh) * k / 4.0))
+    # Bottom edge (bottom-left -> bottom-right, 4 steps)
+    for k in range(4):
+        outer.append((cx - hw + (2.0 * hw) * k / 4.0, cy - hh))
+
+    # Build 16 inner stadium points ordered by exact matching polar angle from (cx, cy)
+    inner_raw: List[Tuple[float, float]] = []
+    for k in range(8):
+        ang = math.pi * k / 7.0
+        inner_raw.append((cx + r * math.cos(ang), cy + half_straight + r * math.sin(ang)))
+    for k in range(8):
+        ang = math.pi + math.pi * k / 7.0
+        inner_raw.append((cx + r * math.cos(ang), cy - half_straight + r * math.sin(ang)))
+
+    # Sort both loops strictly by polar angle in [-pi, pi) so every quad outer[i]-inner[i] is non-crossing & watertight
+    outer.sort(key=lambda pt: math.atan2(pt[1] - cy, pt[0] - cx))
+    inner_raw.sort(key=lambda pt: math.atan2(pt[1] - cy, pt[0] - cx))
+    return outer, inner_raw
 
 
 def export_multicolor_wall_3mf_bytes(
@@ -704,15 +918,95 @@ def _add_wall_label_icon(mb: MeshBuilder, icon: str, cx: float, cy: float, sz: f
         _extrude_stroke_seg(mb, [(x0 + px * sz, y0 + py * sz) for px, py in st], sw, z0, z1)
 
 
-def hex_cell_center(col: int, row: int, pitch_y: float = HSW_PITCH_Y) -> Tuple[float, float]:
-    pitch_x = pitch_y * math.sqrt(3.0) / 2.0
-    cx = col * pitch_x
-    cy = row * pitch_y + (pitch_y * 0.5 if (col % 2 == 1) else 0.0)
+def hex_cell_center(col: int, row: int, pitch_x: float = HSW_PITCH_X) -> Tuple[float, float]:
+    """Pointy-top HSW cell center (RostaP standard: 23.6 mm horizontal pitch, 20.438 mm row pitch, odd rows +11.8 mm)."""
+    pitch_y = pitch_x * math.sqrt(3.0) / 2.0
+    cx = col * pitch_x + (pitch_x * 0.5 if (row % 2 == 1) else 0.0)
+    cy = row * pitch_y
     return (cx, cy)
 
 
+def _add_dovetail_wall_plug(
+    mb: MeshBuilder,
+    cx: float,
+    cy: float,
+    wall_system: str = "hsw",
+    clearance_mm: float = 0.10,
+    anti_elephant_chamfer: float = 0.40,
+    bottom_stop: bool = True,
+) -> None:
+    """
+    v2.4.0: Support-free hollow wall plug with TRUE trapezoidal female dovetail receiver (extruded along Y).
+    - Cross-section in XZ matches add_dovetail_rail_z (9.0->12.2mm over 3.4mm) with +0.20mm/side uniform
+      clearance (9.40->12.60mm over z=0..3.4, pocket depth 3.8mm).
+    - Zero overhang on cheeks (wider on Z=0 build plate, receding outward as Z rises).
+    - bottom_stop=True closes y_min so gravity seats the accessory; bottom_stop=False is pass-through
+      for the upper plug in dual-row (40.88mm vertical) shelf mounts.
+    """
+    flange_h = 5.4
+    slot_d = 3.8
+    hb = (9.0 + 0.40) * 0.5   # 4.70 mm (+0.20mm/side clearance at z=0)
+    ht = (12.2 + 0.40) * 0.5  # 6.30 mm (+0.20mm/side clearance at z=3.4..3.8)
+    bw = 21.6
+    bd = 18.6
+    y_min = cy - bd * 0.5
+    y_max = cy + bd * 0.5
+    if bottom_stop:
+        mb.add_box(cx - bw * 0.5, y_min, 0.0, cx + bw * 0.5, y_min + 2.6, flange_h)
+        y_s0 = y_min + 2.4
+    else:
+        y_s0 = y_min
+    y_s1 = y_max
+    # Build left & right trapezoidal cheeks in (Z, X) plane, extruded along Y via cyclic permutation:
+    # prism coords (u=Z, v=X, w=Y) -> world (X=v, Y=w, Z=u) has det = +1 (preserves outward normals!)
+    mb_ch = MeshBuilder()
+    left_zx = [
+        (0.0, cx - bw * 0.5),
+        (slot_d + 0.1, cx - bw * 0.5),
+        (slot_d + 0.1, cx - ht),
+        (3.4, cx - ht),
+        (0.0, cx - hb),
+    ]
+    right_zx = [
+        (0.0, cx + hb),
+        (3.4, cx + ht),
+        (slot_d + 0.1, cx + ht),
+        (slot_d + 0.1, cx + bw * 0.5),
+        (0.0, cx + bw * 0.5),
+    ]
+    mb_ch.add_prism(left_zx, y_s0, y_s1)
+    mb_ch.add_prism(right_zx, y_s0, y_s1)
+    t_ch = mb_ch.build_array()
+    if len(t_ch) > 0:
+        rot_ch = np.stack([t_ch[:, :, 1], t_ch[:, :, 2], t_ch[:, :, 0]], axis=2)
+        mb.add_triangles(rot_ch)
+    # Solid backing plate uniting cheeks at z = slot_d .. flange_h (wall-facing side)
+    mb.add_box(cx - bw * 0.5, y_min, slot_d, cx + bw * 0.5, y_max, flange_h)
+
+    if wall_system == "opengrid":
+        plug_s = max(19.5, OPENGRID_HOLE - clearance_mm)
+        inner_s = max(12.5, plug_s - 5.2)
+        plug_h = OPENGRID_DEPTH_STD - 0.1
+        c = min(0.8, max(0.35, anti_elephant_chamfer))
+        mb.add_tapered_hollow_ring_prism(
+            [rounded_square_vertices(cx, cy, plug_s), rounded_square_vertices(cx, cy, plug_s), rounded_square_vertices(cx, cy, plug_s - 2.0 * c)],
+            [rounded_square_vertices(cx, cy, inner_s, 1.2), rounded_square_vertices(cx, cy, inner_s, 1.2), rounded_square_vertices(cx, cy, inner_s, 1.2)],
+            [flange_h - 0.1, flange_h + plug_h - c, flange_h + plug_h],
+        )
+    else:
+        plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
+        inner_f = HSW_INSERT_INNER_FLAT
+        plug_h = HSW_DEPTH_STD - 0.2
+        c = min(0.8, max(0.35, anti_elephant_chamfer))
+        mb.add_tapered_hollow_ring_prism(
+            [hex_vertices(cx, cy, plug_f, False), hex_vertices(cx, cy, plug_f, False), hex_vertices(cx, cy, plug_f - 2.0 * c, False)],
+            [hex_vertices(cx, cy, inner_f, False), hex_vertices(cx, cy, inner_f, False), hex_vertices(cx, cy, inner_f, False)],
+            [flange_h - 0.1, flange_h + plug_h - c, flange_h + plug_h],
+        )
+
+
 class HSWGeometryEngine:
-    """Parametric generator for HSW (23.6mm) and openGrid (28mm) panels, connectors, accessories & STL converter."""
+    """Parametric generator for RostaP HSW (pointy-top 23.6mm), openGrid (28mm), Multiboard (25mm) & SKADIS (40x20mm)."""
 
     @staticmethod
     def plan_wall_auto_split(
@@ -730,11 +1024,14 @@ class HSWGeometryEngine:
         if wall_system in ("opengrid", "multiboard", "skadis"):
             pitch_x = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else SKADIS_PITCH_X)
             pitch_y = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else SKADIS_PITCH_Y)
-            pitch = pitch_x
-            max_cols = max(2, int(eff_bed_w // pitch_x))
-            max_rows = max(2, int(eff_bed_h // pitch_y))
-            total_cols = max(2, int(round(max(60.0, wall_w_mm) / pitch_x)))
-            total_rows = max(2, int(round(max(60.0, wall_h_mm) / pitch_y)))
+            extra_w = (SKADIS_PITCH_X * 0.5 + 8.0) if wall_system == "skadis" else 4.8
+            extra_h = 8.0 if wall_system == "skadis" else 4.8
+            cap_c = 16 if wall_system == "skadis" else 24
+            cap_r = 20 if wall_system == "skadis" else 24
+            max_cols = min(cap_c, max(2, int((eff_bed_w - extra_w) // pitch_x)))
+            max_rows = min(cap_r, max(2, int((eff_bed_h - extra_h) // pitch_y)))
+            total_cols = max(2, int(round(max(60.0, wall_w_mm - extra_w) / pitch_x)))
+            total_rows = max(2, int(round(max(60.0, wall_h_mm - extra_h) / pitch_y)))
             tiles_x = max(1, math.ceil(total_cols / max_cols))
             tiles_y = max(1, math.ceil(total_rows / max_rows))
             col_splits, rem_c = [], total_cols
@@ -748,18 +1045,20 @@ class HSWGeometryEngine:
             tiles = []
             for ty, r_cnt in enumerate(row_splits):
                 for tx, c_cnt in enumerate(col_splits):
-                    tw, th = round(c_cnt * pitch_x, 1), round(r_cnt * pitch_y, 1)
-                    tiles.append({"tile_id": f"R{ty+1}C{tx+1}", "cols": c_cnt, "rows": r_cnt, "width_mm": tw, "height_mm": th, "fits_bed": (tw <= eff_bed_w + 1.0 and th <= eff_bed_h + 1.0)})
-            actual_w, actual_h = round(total_cols * pitch_x, 1), round(total_rows * pitch_y, 1)
+                    tw, th = round(c_cnt * pitch_x + extra_w, 1), round(r_cnt * pitch_y + extra_h, 1)
+                    tiles.append({"tile_id": f"R{ty+1}C{tx+1}", "cols": c_cnt, "rows": r_cnt, "width_mm": tw, "height_mm": th, "fits_bed": (tw <= bed_w_mm - 2.0 and th <= bed_h_mm - 2.0)})
+            actual_w, actual_h = round(total_cols * pitch_x + extra_w, 1), round(total_rows * pitch_y + extra_h, 1)
             g_per_cell = 1.6 if economy_mode else 2.4
         else:
-            pitch_y = HSW_PITCH_Y
+            # Pointy-top HSW: horizontal pitch = 23.6 mm, vertical row pitch = 20.4382 mm
             pitch_x = HSW_PITCH_X
-            outer_r = (HSW_INNER_FLAT + 2.0 * (HSW_WALL_LITE if economy_mode else HSW_WALL_STD)) / math.sqrt(3.0)
-            max_cols = max(2, int((eff_bed_w - 2.0 * outer_r) // pitch_x) + 1)
-            max_rows = max(2, int((eff_bed_h - pitch_y * 1.5) // pitch_y) + 1)
-            total_cols = max(2, int(round((max(60.0, wall_w_mm) - 2.0 * outer_r) / pitch_x)) + 1)
-            total_rows = max(2, int(round((max(60.0, wall_h_mm) - pitch_y * 1.5) / pitch_y)) + 1)
+            pitch_y = HSW_PITCH_Y
+            outer_flat = HSW_INNER_FLAT + 2.0 * (HSW_WALL_LITE if economy_mode else HSW_WALL_STD)
+            outer_r = outer_flat / math.sqrt(3.0)
+            max_cols = max(2, int((eff_bed_w - pitch_x * 1.5) // pitch_x) + 1)
+            max_rows = max(2, int((eff_bed_h - 2.0 * outer_r) // pitch_y) + 1)
+            total_cols = max(2, int(round((max(60.0, wall_w_mm) - pitch_x * 1.5) / pitch_x)) + 1)
+            total_rows = max(2, int(round((max(60.0, wall_h_mm) - 2.0 * outer_r) / pitch_y)) + 1)
             tiles_x = max(1, math.ceil(total_cols / max_cols))
             tiles_y = max(1, math.ceil(total_rows / max_rows))
             col_splits, rem_c = [], total_cols
@@ -773,11 +1072,11 @@ class HSWGeometryEngine:
             tiles = []
             for ty, r_cnt in enumerate(row_splits):
                 for tx, c_cnt in enumerate(col_splits):
-                    tw = round((c_cnt - 1) * pitch_x + 2.0 * outer_r, 1)
-                    th = round(r_cnt * pitch_y + (pitch_y * 0.5 if c_cnt > 1 else 0.0), 1)
+                    tw = round(c_cnt * pitch_x + (pitch_x * 0.5 if r_cnt > 1 else 0.0), 1)
+                    th = round((r_cnt - 1) * pitch_y + 2.0 * outer_r, 1)
                     tiles.append({"tile_id": f"R{ty+1}C{tx+1}", "cols": c_cnt, "rows": r_cnt, "width_mm": tw, "height_mm": th, "fits_bed": (tw <= eff_bed_w + 1.0 and th <= eff_bed_h + 1.0)})
-            actual_w = round((total_cols - 1) * pitch_x + 2.0 * outer_r, 1)
-            actual_h = round(total_rows * pitch_y + pitch_y * 0.5, 1)
+            actual_w = round(total_cols * pitch_x + (pitch_x * 0.5 if total_rows > 1 else 0.0), 1)
+            actual_h = round((total_rows - 1) * pitch_y + 2.0 * outer_r, 1)
             g_per_cell = 1.85 if economy_mode else 2.35
 
         seams_v = (tiles_x - 1) * tiles_y
@@ -787,7 +1086,7 @@ class HSWGeometryEngine:
         conn_4way = junctions_4
         screw_mounts = max(4, (tiles_x + 1) * (tiles_y + 1))
         est_panels_g = round(total_cols * total_rows * g_per_cell, 1)
-        est_conns_g = round((conn_2way * 2.2 + conn_4way * 3.8 + screw_mounts * 2.0), 1)
+        est_conns_g = round((conn_2way * 2.4 + conn_4way * 4.2 + screw_mounts * 2.0), 1)
         total_g = round(est_panels_g + est_conns_g, 1)
 
         return {
@@ -824,6 +1123,7 @@ class HSWGeometryEngine:
         excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
         wall_system: str = "hsw",
     ) -> MeshBuilder:
+        """v2.4.0: Official RostaP Pointy-Top HSW panel with 45-deg beveled retention lip (20.2->19.75->20.0mm)."""
         if wall_system == "opengrid":
             return HSWGeometryEngine.build_opengrid_panel(cols, rows, economy_mode, frame_border, excluded_cells)
         if wall_system == "multiboard":
@@ -833,47 +1133,88 @@ class HSWGeometryEngine:
 
         cols = max(1, min(30, int(cols)))
         rows = max(1, min(30, int(rows)))
-        wall = HSW_WALL_LITE if economy_mode else HSW_WALL_STD
+        # Economy/Lite mode saves ~20% filament via 6.4mm depth while keeping full 23.7mm outer_flat (+0.10mm overlap)
+        # so all hex cells remain 100% fused as one watertight connected body (fixes C1 & A2)!
         depth = HSW_DEPTH_LITE if economy_mode else HSW_DEPTH_STD
-        outer_flat = HSW_INNER_FLAT + 2.0 * wall
-        lip_depth = min(1.8, depth * 0.22)
-        lip_inner_flat = HSW_INNER_FLAT - 0.6
+        outer_flat = HSW_PITCH_X + 0.12  # 23.72 mm (+0.12mm overlap across 23.6mm pitch -> zero coplanar gaps!)
+        # Smooth 45-deg beveled snap-in retention lip at front (z=0..1.6mm), compatible with real RostaP 19.75-19.85mm inserts
+        entry_flat = HSW_INNER_FLAT + 0.30   # 20.30 mm easy lead-in at z=0
+        ridge_flat = HSW_INNER_FLAT - 0.25   # 19.75 mm gentle snap ridge at z=0.8
+        barrel_flat = HSW_INNER_FLAT         # 20.00 mm main hex barrel z=1.6..depth
 
         excl = {(int(it[0]), int(it[1])) for it in (excluded_cells or []) if isinstance(it, (list, tuple)) and len(it) >= 2}
         mb = MeshBuilder()
         active_centers: List[Tuple[float, float]] = []
-        for c in range(cols):
-            for r in range(rows):
+        for r in range(rows):
+            for c in range(cols):
                 if (c, r) in excl:
                     continue
-                cx, cy = hex_cell_center(c, r, HSW_PITCH_Y)
+                cx, cy = hex_cell_center(c, r, HSW_PITCH_X)
                 active_centers.append((cx, cy))
-                outer_xy = hex_vertices(cx, cy, outer_flat, flat_top=True)
-                mb.add_hollow_ring_prism(outer_xy, hex_vertices(cx, cy, lip_inner_flat, True), 0.0, lip_depth)
-                mb.add_hollow_ring_prism(outer_xy, hex_vertices(cx, cy, HSW_INNER_FLAT, True), lip_depth, depth)
+                o_xy = hex_vertices(cx, cy, outer_flat, flat_top=False)
+                mb.add_tapered_hollow_ring_prism(
+                    [o_xy, o_xy, o_xy, o_xy],
+                    [
+                        hex_vertices(cx, cy, entry_flat, flat_top=False),
+                        hex_vertices(cx, cy, ridge_flat, flat_top=False),
+                        hex_vertices(cx, cy, barrel_flat, flat_top=False),
+                        hex_vertices(cx, cy, barrel_flat, flat_top=False),
+                    ],
+                    [0.0, 0.8, 1.6, depth],
+                )
 
         if not active_centers:
-            cx, cy = hex_cell_center(0, 0, HSW_PITCH_Y)
-            mb.add_hollow_ring_prism(hex_vertices(cx, cy, outer_flat, True), hex_vertices(cx, cy, HSW_INNER_FLAT, True), 0.0, depth)
+            cx, cy = hex_cell_center(0, 0, HSW_PITCH_X)
+            o_xy = hex_vertices(cx, cy, outer_flat, flat_top=False)
+            mb.add_hollow_ring_prism(o_xy, hex_vertices(cx, cy, HSW_INNER_FLAT, flat_top=False), 0.0, depth)
             active_centers.append((cx, cy))
 
+        if excl and active_centers:
+            fo = HSW_PITCH_X + 0.20
+            fi = fo - 3.6
+            vo = hex_vertices(0.0, 0.0, fo, False)
+            vi = hex_vertices(0.0, 0.0, fi, False)
+            for (ec, er) in excl:
+                if not (0 <= ec < cols and 0 <= er < rows):
+                    continue
+                ecx, ecy = hex_cell_center(ec, er, HSW_PITCH_X)
+                for i in range(6):
+                    ang = math.radians(60.0 + 60.0 * i)
+                    ncx, ncy = ecx + HSW_PITCH_X * math.cos(ang), ecy + HSW_PITCH_X * math.sin(ang)
+                    nb_excl = False
+                    for (oc, orow) in excl:
+                        ocx, ocy = hex_cell_center(oc, orow, HSW_PITCH_X)
+                        if abs(ocx - ncx) < 0.5 and abs(ocy - ncy) < 0.5:
+                            nb_excl = True
+                            break
+                    if nb_excl:
+                        continue
+                    j = (i + 1) % 6
+                    quad = [
+                        (ecx + vo[i][0], ecy + vo[i][1]),
+                        (ecx + vo[j][0], ecy + vo[j][1]),
+                        (ecx + vi[j][0], ecy + vi[j][1]),
+                        (ecx + vi[i][0], ecy + vi[i][1]),
+                    ]
+                    mb.add_prism(quad, 0.0, depth)
         if frame_border and active_centers:
             xs = [p[0] for p in active_centers]
             ys = [p[1] for p in active_centers]
             r_out = outer_flat / math.sqrt(3.0)
-            min_x, max_x = min(xs) - r_out, max(xs) + r_out
-            min_y, max_y = min(ys) - outer_flat * 0.5, max(ys) + outer_flat * 0.5
+            min_x, max_x = min(xs) - outer_flat * 0.5, max(xs) + outer_flat * 0.5
+            min_y, max_y = min(ys) - r_out, max(ys) + r_out
             bw = 2.4
-            mb.add_box(min_x - bw, min_y - bw, 0.0, max_x + bw, min_y, depth)
-            mb.add_box(min_x - bw, max_y, 0.0, max_x + bw, max_y + bw, depth)
-            mb.add_box(min_x - bw, min_y, 0.0, min_x, max_y, depth)
-            mb.add_box(max_x, min_y, 0.0, max_x + bw, max_y, depth)
+            e = OVERLAP_EPS
+            mb.add_box(min_x - bw, min_y - bw, 0.0, max_x + bw, min_y + e, depth)
+            mb.add_box(min_x - bw, max_y - e, 0.0, max_x + bw, max_y + bw, depth)
+            mb.add_box(min_x - bw, min_y, 0.0, min_x + e, max_y, depth)
+            mb.add_box(max_x - e, min_y, 0.0, max_x + bw, max_y, depth)
 
         if front_marker and active_centers:
+            # Flush front-face orientation marker inside top hex apex (0mm protrusion beyond outer contour)
             tx, ty = max(active_centers, key=lambda pt: (pt[1], -pt[0]))
-            top_edge_y = ty + outer_flat * 0.5 - 0.9
-            mb.add_box(tx - 3.0, top_edge_y - 0.6, depth, tx + 3.0, top_edge_y + 0.6, depth + 0.6)
-            mb.add_box(tx - 0.6, top_edge_y - 0.6, depth, tx + 0.6, top_edge_y + 1.4, depth + 0.6)
+            r_out = outer_flat / math.sqrt(3.0)
+            mb.add_box(tx - 2.0, ty + r_out - 2.4, 0.0, tx + 2.0, ty + r_out - 0.2, 1.4)
         return mb
 
     @staticmethod
@@ -884,7 +1225,7 @@ class HSWGeometryEngine:
         frame_border: bool = False,
         excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> MeshBuilder:
-        """v2.0.0: Open-source openGrid (28.0 mm pitch) modular wall panel with Lite 4.0mm / Full 6.8mm thickness."""
+        """v2.4.0: openGrid (28.0 mm pitch) modular wall panel with smooth 45-deg beveled snap ridge (no blocking cliff)."""
         cols = max(1, min(24, int(cols)))
         rows = max(1, min(24, int(rows)))
         depth = OPENGRID_DEPTH_LITE if lite_mode else OPENGRID_DEPTH_STD
@@ -898,11 +1239,18 @@ class HSWGeometryEngine:
                 cx = c * OPENGRID_PITCH
                 cy = r * OPENGRID_PITCH
                 active.append((cx, cy))
-                outer_sq = square_vertices(cx, cy, OPENGRID_PITCH)
-                inner_sq = square_vertices(cx, cy, OPENGRID_HOLE)
-                lip_sq = square_vertices(cx, cy, OPENGRID_HOLE - 1.2)
-                mb.add_hollow_ring_prism(outer_sq, lip_sq, 0.0, min(1.4, depth * 0.25))
-                mb.add_hollow_ring_prism(outer_sq, inner_sq, min(1.4, depth * 0.25), depth)
+                # 16-vertex outer square (+0.12mm overlap) paired with 16-vertex rounded inner hole (R=1.8mm)
+                o_sq = rounded_square_vertices(cx, cy, OPENGRID_PITCH + 0.12, radius=0.2)
+                mb.add_tapered_hollow_ring_prism(
+                    [o_sq, o_sq, o_sq, o_sq],
+                    [
+                        rounded_square_vertices(cx, cy, OPENGRID_HOLE + 0.35, radius=1.8),
+                        rounded_square_vertices(cx, cy, OPENGRID_HOLE - 0.25, radius=1.8),
+                        rounded_square_vertices(cx, cy, OPENGRID_HOLE, radius=1.8),
+                        rounded_square_vertices(cx, cy, OPENGRID_HOLE, radius=1.8),
+                    ],
+                    [0.0, 0.8, 1.6, depth],
+                )
         if not active:
             mb.add_hollow_ring_prism(square_vertices(0.0, 0.0, OPENGRID_PITCH), square_vertices(0.0, 0.0, OPENGRID_HOLE), 0.0, depth)
         if frame_border and active:
@@ -922,22 +1270,45 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.12,
         anti_elephant_chamfer: float = 0.4,
     ) -> MeshBuilder:
-        """v2.0.0: Snap connector for openGrid 28mm wall tiles (1-way, 2-way, 4-way)."""
+        """v2.4.0: Hollow openGrid 28mm snap connector with narrow bridge straps & through-bore (1way, 2way, 4way, screw)."""
         mb = MeshBuilder()
         plug = max(19.5, OPENGRID_HOLE - clearance_mm)
-        plug_h = OPENGRID_DEPTH_STD + 0.2
-        flange_h = 2.4
-        if kind == "1way":
-            pts = [(0.0, 0.0)]
-        elif kind == "4way":
+        inner = max(12.5, plug - 5.2)
+        flange_h = 1.8
+        flange_s = OPENGRID_HOLE + 3.2
+        c = min(0.8, max(0.35, anti_elephant_chamfer))
+        if kind == "4way":
             pts = [(0.0, 0.0), (OPENGRID_PITCH, 0.0), (0.0, OPENGRID_PITCH), (OPENGRID_PITCH, OPENGRID_PITCH)]
-        else:
+            bridges = [((0.0, 0.0), (OPENGRID_PITCH, 0.0)), ((0.0, OPENGRID_PITCH), (OPENGRID_PITCH, OPENGRID_PITCH)), ((0.0, 0.0), (0.0, OPENGRID_PITCH)), ((OPENGRID_PITCH, 0.0), (OPENGRID_PITCH, OPENGRID_PITCH))]
+        elif kind == "2way":
             pts = [(0.0, 0.0), (OPENGRID_PITCH, 0.0)]
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        mb.add_box(min(xs) - 9.0, min(ys) - 9.0, 0.0, max(xs) + 9.0, max(ys) + 9.0, flange_h)
+            bridges = [((0.0, 0.0), (OPENGRID_PITCH, 0.0))]
+        else:
+            pts = [(0.0, 0.0)]
+            bridges = []
+
+        for (x0, y0), (x1, y1) in bridges:
+            if abs(y1 - y0) < 1e-3:
+                mb.add_box(min(x0, x1) + flange_s * 0.45, y0 - 3.2, 0.0, max(x0, x1) - flange_s * 0.45, y0 + 3.2, flange_h)
+            else:
+                mb.add_box(x0 - 3.2, min(y0, y1) + flange_s * 0.45, 0.0, x0 + 3.2, max(y0, y1) - flange_s * 0.45, flange_h)
+
+        plug_h = OPENGRID_DEPTH_STD - 0.1
         for cx, cy in pts:
-            mb.add_prism(square_vertices(cx, cy, plug), flange_h, flange_h + plug_h, top_chamfer=anti_elephant_chamfer)
+            if kind in ("screw_m3", "screw_m4"):
+                sd = 3.4 if kind == "screw_m3" else 4.4
+                hd = sd * 2.0
+                mb.add_tapered_hollow_ring_prism(
+                    [rounded_square_vertices(cx, cy, flange_s, 2.0), rounded_square_vertices(cx, cy, flange_s, 2.0), rounded_square_vertices(cx, cy, plug, 1.8), rounded_square_vertices(cx, cy, plug, 1.8), rounded_square_vertices(cx, cy, plug - 2.0 * c, 1.6)],
+                    [circle_vertices(cx, cy, hd, 16), circle_vertices(cx, cy, hd, 16), circle_vertices(cx, cy, sd, 16), circle_vertices(cx, cy, sd, 16), circle_vertices(cx, cy, sd, 16)],
+                    [0.0, flange_h, flange_h + 1.6, flange_h + plug_h - c, flange_h + plug_h],
+                )
+            else:
+                mb.add_tapered_hollow_ring_prism(
+                    [rounded_square_vertices(cx, cy, flange_s, 2.0), rounded_square_vertices(cx, cy, flange_s, 2.0), rounded_square_vertices(cx, cy, plug, 1.8), rounded_square_vertices(cx, cy, plug, 1.8), rounded_square_vertices(cx, cy, plug - 2.0 * c, 1.6)],
+                    [rounded_square_vertices(cx, cy, inner, 1.2), rounded_square_vertices(cx, cy, inner, 1.2), rounded_square_vertices(cx, cy, inner, 1.2), rounded_square_vertices(cx, cy, inner, 1.2), rounded_square_vertices(cx, cy, inner, 1.2)],
+                    [0.0, flange_h, flange_h + 0.05, flange_h + plug_h - c, flange_h + plug_h],
+                )
         return mb
 
     @staticmethod
@@ -948,30 +1319,42 @@ class HSWGeometryEngine:
         frame_border: bool = False,
         excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> MeshBuilder:
-        """v2.1.0: Native Multiboard (25.0 mm pitch) modular octagonal-hole wall tile (watertight)."""
+        """v2.4.0: Multiboard (25.0 mm pitch) octagonal-hole tile with beveled entry & 6mm corner peg holes."""
         cols = max(1, min(24, int(cols)))
         rows = max(1, min(24, int(rows)))
         depth = MULTIBOARD_DEPTH_LITE if lite_mode else MULTIBOARD_DEPTH_STD
         excl = {(int(it[0]), int(it[1])) for it in (excluded_cells or []) if isinstance(it, (list, tuple)) and len(it) >= 2}
         mb = MeshBuilder()
         active: List[Tuple[float, float]] = []
+        active_set = set()
         for c in range(cols):
             for r in range(rows):
                 if (c, r) in excl:
                     continue
                 cx, cy = c * MULTIBOARD_PITCH, r * MULTIBOARD_PITCH
                 active.append((cx, cy))
-                outer_oct = square_vertices(cx, cy, MULTIBOARD_PITCH)
-                inner_oct = octagon_vertices(cx, cy, MULTIBOARD_HOLE_FLAT)
-                # Use 8-point outer ring matching 8-point octagon hole for clean watertight loft!
-                outer_8 = octagon_vertices(cx, cy, MULTIBOARD_PITCH)
-                mb.add_hollow_ring_prism(outer_8, inner_oct, 0.0, depth)
-                # Corner bridge webbing to square cell footprint
-                s = MULTIBOARD_PITCH * 0.5
-                mb.add_box(cx - s, cy - s, 0.0, cx - s + 3.2, cy - s + 3.2, depth)
-                mb.add_box(cx + s - 3.2, cy - s, 0.0, cx + s, cy - s + 3.2, depth)
-                mb.add_box(cx - s, cy + s - 3.2, 0.0, cx - s + 3.2, cy + s, depth)
-                mb.add_box(cx + s - 3.2, cy + s - 3.2, 0.0, cx + s, cy + s, depth)
+                active_set.add((c, r))
+                o8 = octagon_vertices(cx, cy, MULTIBOARD_PITCH + 0.12)
+                mb.add_tapered_hollow_ring_prism(
+                    [o8, o8, o8],
+                    [
+                        octagon_vertices(cx, cy, MULTIBOARD_HOLE_FLAT + 0.4),
+                        octagon_vertices(cx, cy, MULTIBOARD_HOLE_FLAT),
+                        octagon_vertices(cx, cy, MULTIBOARD_HOLE_FLAT),
+                    ],
+                    [0.0, 0.7, depth],
+                )
+        # Real Multiboard-style corner webbing with 6.0mm peg/screw holes at internal 4-cell junctions
+        for c in range(cols - 1):
+            for r in range(rows - 1):
+                if (c, r) in active_set and (c + 1, r) in active_set and (c, r + 1) in active_set and (c + 1, r + 1) in active_set:
+                    jx = (c + 0.5) * MULTIBOARD_PITCH
+                    jy = (r + 0.5) * MULTIBOARD_PITCH
+                    mb.add_hollow_ring_prism(
+                        octagon_vertices(jx, jy, 12.2),
+                        octagon_vertices(jx, jy, 6.0),
+                        0.0, depth,
+                    )
         if not active:
             mb.add_hollow_ring_prism(octagon_vertices(0.0, 0.0, MULTIBOARD_PITCH), octagon_vertices(0.0, 0.0, MULTIBOARD_HOLE_FLAT), 0.0, depth)
         if frame_border and active:
@@ -991,22 +1374,34 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.12,
         anti_elephant_chamfer: float = 0.4,
     ) -> MeshBuilder:
-        """v2.1.0: Snap connector for Multiboard 25mm octagonal tiles (1-way, 2-way, 4-way)."""
+        """v2.4.0: Hollow octagonal snap connector for Multiboard 25mm tiles (keeps center bore open)."""
         mb = MeshBuilder()
         plug = max(16.8, MULTIBOARD_HOLE_FLAT - clearance_mm)
+        inner = max(11.6, plug - 5.2)
         plug_h = MULTIBOARD_DEPTH_STD + 0.3
-        flange_h = 2.4
-        if kind == "1way":
-            pts = [(0.0, 0.0)]
-        elif kind == "4way":
+        flange_h = 1.8
+        flange_f = MULTIBOARD_HOLE_FLAT + 3.2
+        c = min(0.8, max(0.35, anti_elephant_chamfer))
+        if kind == "4way":
             pts = [(0.0, 0.0), (MULTIBOARD_PITCH, 0.0), (0.0, MULTIBOARD_PITCH), (MULTIBOARD_PITCH, MULTIBOARD_PITCH)]
-        else:
+            bridges = [((0.0, 0.0), (MULTIBOARD_PITCH, 0.0)), ((0.0, MULTIBOARD_PITCH), (MULTIBOARD_PITCH, MULTIBOARD_PITCH)), ((0.0, 0.0), (0.0, MULTIBOARD_PITCH)), ((MULTIBOARD_PITCH, 0.0), (MULTIBOARD_PITCH, MULTIBOARD_PITCH))]
+        elif kind == "2way":
             pts = [(0.0, 0.0), (MULTIBOARD_PITCH, 0.0)]
-        xs = [p[0] for p in pts]
-        ys = [p[1] for p in pts]
-        mb.add_box(min(xs) - 8.5, min(ys) - 8.5, 0.0, max(xs) + 8.5, max(ys) + 8.5, flange_h)
+            bridges = [((0.0, 0.0), (MULTIBOARD_PITCH, 0.0))]
+        else:
+            pts = [(0.0, 0.0)]
+            bridges = []
+        for (x0, y0), (x1, y1) in bridges:
+            if abs(y1 - y0) < 1e-3:
+                mb.add_box(min(x0, x1) + flange_f * 0.42, y0 - 3.0, 0.0, max(x0, x1) - flange_f * 0.42, y0 + 3.0, flange_h)
+            else:
+                mb.add_box(x0 - 3.0, min(y0, y1) + flange_f * 0.42, 0.0, x0 + 3.0, max(y0, y1) - flange_f * 0.42, flange_h)
         for cx, cy in pts:
-            mb.add_prism(octagon_vertices(cx, cy, plug), flange_h, flange_h + plug_h, top_chamfer=anti_elephant_chamfer)
+            mb.add_tapered_hollow_ring_prism(
+                [octagon_vertices(cx, cy, flange_f), octagon_vertices(cx, cy, flange_f), octagon_vertices(cx, cy, plug), octagon_vertices(cx, cy, plug), octagon_vertices(cx, cy, plug - 2.0 * c)],
+                [octagon_vertices(cx, cy, inner), octagon_vertices(cx, cy, inner), octagon_vertices(cx, cy, inner), octagon_vertices(cx, cy, inner), octagon_vertices(cx, cy, inner)],
+                [0.0, flange_h, flange_h + 0.05, flange_h + plug_h - c, flange_h + plug_h],
+            )
         return mb
 
     @staticmethod
@@ -1016,22 +1411,29 @@ class HSWGeometryEngine:
         frame_border: bool = True,
         excluded_cells: Optional[Sequence[Tuple[int, int]]] = None,
     ) -> MeshBuilder:
-        """v2.1.0: Native IKEA SKADIS pegboard tile (40x20mm staggered pitch, 5x15mm slots, 5mm thick)."""
+        """v2.4.0: Native IKEA SKADIS pegboard tile (40x20mm staggered pitch, true rounded 5x15mm oblong slots, 5mm thick)."""
         cols = max(1, min(16, int(cols)))
         rows = max(1, min(20, int(rows)))
         depth = SKADIS_DEPTH
         excl = {(int(it[0]), int(it[1])) for it in (excluded_cells or []) if isinstance(it, (list, tuple)) and len(it) >= 2}
         mb = MeshBuilder()
         for r in range(rows):
-            x_off = (SKADIS_PITCH_X * 0.5) if (r % 2 == 1) else 0.0
+            is_odd = (r % 2 == 1)
+            x_off = (SKADIS_PITCH_X * 0.5) if is_odd else 0.0
+            cy = r * SKADIS_PITCH_Y
+            y_lo, y_hi = cy - SKADIS_PITCH_Y * 0.5, cy + SKADIS_PITCH_Y * 0.5
+            # Solid half-cell filler on staggered row ends so board is continuous edge-to-edge
+            if is_odd:
+                mb.add_box(-SKADIS_PITCH_X * 0.5, y_lo, 0.0, OVERLAP_EPS, y_hi, depth)
+            else:
+                x_end = cols * SKADIS_PITCH_X - SKADIS_PITCH_X * 0.5
+                mb.add_box(x_end - OVERLAP_EPS, y_lo, 0.0, x_end + SKADIS_PITCH_X * 0.5, y_hi, depth)
             for c in range(cols):
+                cx = c * SKADIS_PITCH_X + x_off
                 if (c, r) in excl:
                     continue
-                cx = c * SKADIS_PITCH_X + x_off
-                cy = r * SKADIS_PITCH_Y
-                outer_r = rect_vertices(cx, cy, SKADIS_PITCH_X, SKADIS_PITCH_Y)
-                inner_s = rect_vertices(cx, cy, SKADIS_SLOT_W, SKADIS_SLOT_H)
-                mb.add_hollow_ring_prism(outer_r, inner_s, 0.0, depth)
+                outer_16, inner_16 = stadium_and_outer_rect_16(cx, cy, SKADIS_PITCH_X + 0.12, SKADIS_PITCH_Y + 0.12, SKADIS_SLOT_W, SKADIS_SLOT_H)
+                mb.add_hollow_ring_prism(outer_16, inner_16, 0.0, depth)
         if frame_border:
             w_tot = cols * SKADIS_PITCH_X + SKADIS_PITCH_X * 0.5
             h_tot = rows * SKADIS_PITCH_Y
@@ -1045,15 +1447,22 @@ class HSWGeometryEngine:
 
     @staticmethod
     def build_skadis_connector(kind: str = "2way") -> MeshBuilder:
-        """v2.1.0: Native IKEA SKADIS dual-hook wall clip / tile joiner."""
+        """v2.4.0: IKEA SKADIS clip printed LYING FLAT ON SIDE (Z=0..4.6mm, 0-deg overhang, max layer strength)."""
         mb = MeshBuilder()
-        span = 1 if kind == "1way" else 2
-        w = span * SKADIS_PITCH_X + 12.0
-        mb.add_box(-6.0, -7.0, 0.0, w - 6.0, 7.0, 3.2)
-        for i in range(span):
-            cx = i * SKADIS_PITCH_X
-            mb.add_box(cx - 2.3, -2.3, 3.2, cx + 2.3, 2.3, 8.6)
-            mb.add_box(cx - 2.3, -7.5, 8.6, cx + 2.3, 2.3, 11.4)
+        # Hook thickness along Z = 4.6mm (fits 5.0mm SKADIS slot with 0.4mm clearance)
+        t_z = 4.6
+        # Vertical spine in XY: backplate along X=0..3.6, hook neck along X=3.6..8.9 (5.3mm throat for 5.0mm board), drop tail X=8.9..11.9
+        if kind == "1way":
+            # Single hook clip lying flat on Z=0
+            mb.add_box(0.0, 0.0, 0.0, 3.6, 22.0, t_z)
+            mb.add_box(3.6, 13.0, 0.0, 8.9, 17.8, t_z)
+            mb.add_box(8.9, 6.0, 0.0, 11.9, 17.8, t_z)
+        else:
+            # Dual vertical SKADIS tile joiner spanning 2 staggered rows (40mm vertical pitch) lying flat on Z=0
+            mb.add_box(0.0, 0.0, 0.0, 3.6, 58.0, t_z)
+            for hy in (10.0, 50.0):
+                mb.add_box(3.6, hy, 0.0, 8.9, hy + 4.8, t_z)
+                mb.add_box(8.9, hy - 7.0, 0.0, 11.9, hy + 4.8, t_z)
         return mb
 
     @staticmethod
@@ -1067,18 +1476,18 @@ class HSWGeometryEngine:
         anti_elephant_chamfer: float = 0.4,
     ) -> Tuple[bytes, Dict[str, Any]]:
         """
-        v2.1.0: Multicolor .3MF Wall Labels & Batch Plate (AMS / ACE Pro)
-        for HSW (Hex Cap), openGrid (28mm Snap), Multiboard (25mm Octa Snap), or SKADIS (Slot Plate).
+        v2.4.0: Face-Down Multicolor .3MF Wall Labels (0.6mm flush bed-side text/icon + REAL rising wall plug on back, 0 supports!).
         """
         clean = [str(t).strip() for t in (texts or []) if str(t).strip()][:18]
         if not clean:
             clean = ["TOOLS"]
         cols = min(3, max(1, len(clean)))
-        lw = 44.0 if wall_system == "skadis" else 38.0
-        lh = 18.0 if wall_system == "skadis" else 16.0
+        lw = 44.0 if wall_system == "skadis" else 34.0
+        lh = 24.0 if wall_system == "skadis" else 30.0
         gap = 6.0
         face_h = 2.0
         ink_h = 0.6
+        c_ch = min(0.8, max(0.35, anti_elephant_chamfer))
 
         mb_base = MeshBuilder()
         mb_ink = MeshBuilder()
@@ -1089,34 +1498,62 @@ class HSWGeometryEngine:
             cx = c * (lw + gap)
             cy = r * (lh + gap)
 
-            # Rear mounting plug (z < 0 shifted cleanly, so place plug on top OR face-down? Print face-up: plug at bottom z=0..plug_h? Wait: face-up with plug on back needs supports -> instead print faceplate flat at z=0..2.0 and snap clip integrated cleanly!)
-            # Print faceplate flat on bed (z=0..face_h) with raised multicolor text/icon (z=face_h..face_h+ink_h)
-            # AND side/snap retention tabs OR hex boss on back (Wait: for zero-support printing, hex cap has solid hex base z=0..2.0 + text z=2.0..2.6!)
+            # Face-down multicolor: flush text/icon sits at Z=0.0..0.6 (mirrored in X so it reads forward when mounted!),
+            # backing plate sits at Z=0.6..2.0, and the REAL hollow wall plug rises from Z=2.0..2.0+depth (0 supports!)
             if wall_system == "hsw":
-                # Hexagonal HSW snap-in badge (28mm hex faceplate + 19.8mm rear fit ring)
-                mb_base.add_prism(hex_vertices(cx, cy, 26.0, True), 0.0, face_h)
-                mb_base.add_prism(hex_vertices(cx, cy, max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm), True), face_h, face_h + 0.0)
-                text_w = 20.0
-                text_h = 6.2
+                mb_base.add_prism(hex_vertices(cx, cy, 23.2, flat_top=False), ink_h, face_h)
+                plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
+                mb_base.add_tapered_hollow_ring_prism(
+                    [hex_vertices(cx, cy, plug_f, False), hex_vertices(cx, cy, plug_f, False), hex_vertices(cx, cy, plug_f - 2.0 * c_ch, False)],
+                    [hex_vertices(cx, cy, HSW_INSERT_INNER_FLAT, False), hex_vertices(cx, cy, HSW_INSERT_INNER_FLAT, False), hex_vertices(cx, cy, HSW_INSERT_INNER_FLAT, False)],
+                    [face_h, face_h + HSW_DEPTH_STD - c_ch, face_h + HSW_DEPTH_STD],
+                )
+                text_w = 18.0
+                text_h = 5.4
+            elif wall_system == "opengrid":
+                mb_base.add_box(cx - 13.0, cy - 13.0, ink_h, cx + 13.0, cy + 13.0, face_h)
+                plug_s = max(19.5, OPENGRID_HOLE - clearance_mm)
+                inner_s = max(12.5, plug_s - 5.2)
+                mb_base.add_tapered_hollow_ring_prism(
+                    [square_vertices(cx, cy, plug_s), square_vertices(cx, cy, plug_s), square_vertices(cx, cy, plug_s - 2.0 * c_ch)],
+                    [square_vertices(cx, cy, inner_s), square_vertices(cx, cy, inner_s), square_vertices(cx, cy, inner_s)],
+                    [face_h, face_h + OPENGRID_DEPTH_STD - c_ch, face_h + OPENGRID_DEPTH_STD],
+                )
+                text_w = 21.0
+                text_h = 6.0
             elif wall_system == "multiboard":
-                mb_base.add_prism(octagon_vertices(cx, cy, 26.0), 0.0, face_h)
-                text_w = 20.0
-                text_h = 6.2
+                mb_base.add_prism(octagon_vertices(cx, cy, 24.0), ink_h, face_h)
+                plug_m = max(16.8, MULTIBOARD_HOLE_FLAT - clearance_mm)
+                inner_m = max(11.6, plug_m - 5.2)
+                mb_base.add_tapered_hollow_ring_prism(
+                    [octagon_vertices(cx, cy, plug_m), octagon_vertices(cx, cy, plug_m), octagon_vertices(cx, cy, plug_m - 2.0 * c_ch)],
+                    [octagon_vertices(cx, cy, inner_m), octagon_vertices(cx, cy, inner_m), octagon_vertices(cx, cy, inner_m)],
+                    [face_h, face_h + MULTIBOARD_DEPTH_STD - c_ch, face_h + MULTIBOARD_DEPTH_STD],
+                )
+                text_w = 18.0
+                text_h = 5.4
             else:
-                mb_base.add_box(cx - lw * 0.5, cy - lh * 0.5, 0.0, cx + lw * 0.5, cy + lh * 0.5, face_h)
+                # SKADIS nameplate with rear 4.6mm press-fit slot tab rising straight up (Z=2.0..7.5mm)
+                mb_base.add_box(cx - lw * 0.5, cy - lh * 0.5, ink_h, cx + lw * 0.5, cy + lh * 0.5, face_h)
+                mb_base.add_box(cx - 2.3, cy - 7.0, face_h, cx + 2.3, cy + 7.0, face_h + SKADIS_DEPTH + 0.5)
                 text_w = lw - 6.0
-                text_h = lh * 0.48
+                text_h = 6.2
 
+            # Build flush inlay text/icon at Z=0.0..ink_h and mirror X around cx for face-down print readability
+            mb_tmp = MeshBuilder()
             has_icon = str(icon_name or "").lower() in _LBL_ICONS
-            if has_icon and wall_system not in ("hsw", "multiboard"):
-                ic_sz = lh * 0.58
-                _add_wall_label_icon(mb_ink, icon_name, cx - lw * 0.5 + 3.0 + ic_sz * 0.5, cy, ic_sz, face_h, face_h + ink_h)
-                _add_wall_label_text(mb_ink, txt, cx + ic_sz * 0.45, cy, text_w - ic_sz - 2.0, text_h, face_h, face_h + ink_h)
-            elif has_icon:
-                _add_wall_label_icon(mb_ink, icon_name, cx, cy + 4.4, 7.2, face_h, face_h + ink_h)
-                _add_wall_label_text(mb_ink, txt, cx, cy - 4.2, text_w, 5.2, face_h, face_h + ink_h)
+            if has_icon:
+                _add_wall_label_icon(mb_tmp, icon_name, cx, cy + 4.4, 6.8, 0.0, ink_h)
+                _add_wall_label_text(mb_tmp, txt, cx, cy - 4.0, text_w, 4.8, 0.0, ink_h)
             else:
-                _add_wall_label_text(mb_ink, txt, cx, cy, text_w, text_h, face_h, face_h + ink_h)
+                _add_wall_label_text(mb_tmp, txt, cx, cy, text_w, text_h, 0.0, ink_h)
+            arr_t = mb_tmp.build_array()
+            if len(arr_t) > 0:
+                mir = arr_t.copy()
+                mir[:, :, 0] = 2.0 * cx - mir[:, :, 0]
+                # Flip triangle winding after X reflection so outward normals stay valid!
+                mir = mir[:, [0, 2, 1], :]
+                mb_ink.add_triangles(mir)
 
         raw = export_multicolor_wall_3mf_bytes([
             (f"{wall_system}_Labels_Base_{len(clean)}x", mb_base, base_color),
@@ -1173,7 +1610,6 @@ class HSWGeometryEngine:
                     return out, max_bin + 1, "maxrects"
             except Exception:
                 pass
-        # Deterministic shelf-packing fallback
         out_fb: List[Tuple[str, MeshBuilder, Tuple[float, float, float]]] = []
         cx, cy, row_h = 0.0, 0.0, 0.0
         for name, mb, sx, sy in items:
@@ -1198,7 +1634,7 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> Tuple[bytes, Dict[str, Any]]:
-        """v2.3.0: Export complete multi-object .3MF project with native connectors & built-in MaxRects multi-bed nesting."""
+        """v2.4.0: Export complete multi-object .3MF project with functional hollow connectors & MaxRects multi-bed nesting."""
         plan = HSWGeometryEngine.plan_wall_auto_split(wall_w_mm, wall_h_mm, bed_w_mm, bed_h_mm, economy_mode, wall_system)
         raw_items: List[Tuple[str, MeshBuilder, float, float]] = []
         for t in plan["tiles"]:
@@ -1208,15 +1644,103 @@ class HSWGeometryEngine:
         c2 = HSWGeometryEngine._build_native_connector(wall_system, "2way", clearance_mm, anti_elephant_chamfer)
         c4 = HSWGeometryEngine._build_native_connector(wall_system, "4way", clearance_mm, anti_elephant_chamfer)
         m2, m4 = c2.metrics(), c4.metrics()
-        n_c2 = min(16, max(1, plan["bom"]["connectors_2way"]))
-        n_c4 = min(8, plan["bom"]["connectors_4way"])
+        req_c2 = max(1, int(plan["bom"]["connectors_2way"]))
+        req_c4 = max(0, int(plan["bom"]["connectors_4way"]))
+        n_c2 = min(120, req_c2)
+        n_c4 = min(60, req_c4)
+        connectors_truncated = (n_c2 < req_c2) or (n_c4 < req_c4)
         for i in range(n_c2):
             raw_items.append((f"{wall_system}_conn2way_{i+1}", c2, m2["size_x"], m2["size_y"]))
         for j in range(n_c4):
             raw_items.append((f"{wall_system}_conn4way_{j+1}", c4, m4["size_x"], m4["size_y"]))
         named_meshes, beds_used, packer_engine = HSWGeometryEngine._nest_wall_kit_items(raw_items, bed_w_mm, bed_h_mm)
         data_3mf = export_multi_object_3mf_bytes(named_meshes)
-        return data_3mf, {"object_count": len(named_meshes), "plan": plan, "bytes": len(data_3mf), "beds_used": beds_used, "packer": packer_engine}
+        return data_3mf, {"object_count": len(named_meshes), "plan": plan, "bytes": len(data_3mf), "beds_used": beds_used, "packer": packer_engine, "connectors_2way_exported": n_c2, "connectors_4way_exported": n_c4, "connectors_truncated": connectors_truncated}
+
+    @staticmethod
+    def _nest_by_plate(items: Sequence[Tuple[str, MeshBuilder, float, float]], bed_w_mm: float, bed_h_mm: float, margin_mm: float = 8.0) -> Tuple[Dict[int, List[Any]], str]:
+        """A8: MaxRects-BSSF returning per-plate local coordinates (all objects inside bed!)."""
+        bw, bh = max(120.0, float(bed_w_mm)), max(120.0, float(bed_h_mm))
+        plates: Dict[int, List[Any]] = {}
+        packer = _builtin_new_packer(rotation=False)
+        for idx, (_, _, sx, sy) in enumerate(items):
+            packer.add_rect(max(1, int(math.ceil(sx + margin_mm))), max(1, int(math.ceil(sy + margin_mm))), rid=idx)
+        for _ in range(max(4, len(items))):
+            packer.add_bin(int(bw), int(bh))
+        packer.pack()
+        placed = {int(rid): (int(b), float(x), float(y)) for b, x, y, _w, _h, rid in packer.rect_list()}
+        if len(placed) == len(items):
+            for idx, (name, mb, _, _) in enumerate(items):
+                b, px, py = placed[idx]
+                plates.setdefault(b, []).append((name, mb, (px, py, 0.0)))
+            return plates, "maxrects"
+        b, cx, cy, row_h = 0, 0.0, 0.0, 0.0
+        for name, mb, sx, sy in items:
+            if cx > 0.0 and cx + sx > bw:
+                cx, cy, row_h = 0.0, cy + row_h + margin_mm, 0.0
+            if cy + sy > bh:
+                b, cx, cy, row_h = b + 1, 0.0, 0.0, 0.0
+            plates.setdefault(b, []).append((name, mb, (cx, cy, 0.0)))
+            cx += sx + margin_mm
+            row_h = max(row_h, sy)
+        return plates, "shelf"
+
+    @staticmethod
+    def build_wall_kit_plates(
+        wall_w_mm: float,
+        wall_h_mm: float,
+        bed_w_mm: float,
+        bed_h_mm: float,
+        economy_mode: bool = False,
+        frame_border: bool = False,
+        wall_system: str = "hsw",
+        clearance_mm: float = 0.10,
+        anti_elephant_chamfer: float = 0.40,
+    ) -> Tuple[bytes, Dict[str, Any]]:
+        """A8+N6: Export one .3MF per print plate inside a ZIP (0 objects off-bed!) + integral BOM.txt."""
+        ws = _norm_ws(wall_system)
+        plan = HSWGeometryEngine.plan_wall_auto_split(wall_w_mm, wall_h_mm, bed_w_mm, bed_h_mm, economy_mode, ws)
+        items: List[Tuple[str, MeshBuilder, float, float]] = []
+        for t in plan["tiles"]:
+            mb = HSWGeometryEngine.build_panel(t["cols"], t["rows"], economy_mode, frame_border, True, None, ws)
+            m = mb.metrics()
+            items.append((f"{ws}_panel_{t['tile_id']}_{t['cols']}x{t['rows']}", mb, m["size_x"], m["size_y"]))
+        req_c2 = max(1, int(plan["bom"]["connectors_2way"]))
+        req_c4 = max(0, int(plan["bom"]["connectors_4way"]))
+        c2 = HSWGeometryEngine._build_native_connector(ws, "2way", clearance_mm, anti_elephant_chamfer)
+        c4 = HSWGeometryEngine._build_native_connector(ws, "4way", clearance_mm, anti_elephant_chamfer)
+        m2, m4 = c2.metrics(), c4.metrics()
+        for i in range(req_c2):
+            items.append((f"{ws}_conn2way_{i+1}", c2, m2["size_x"], m2["size_y"]))
+        for j in range(req_c4):
+            items.append((f"{ws}_conn4way_{j+1}", c4, m4["size_x"], m4["size_y"]))
+        plates, engine = HSWGeometryEngine._nest_by_plate(items, bed_w_mm, bed_h_mm)
+        bom = plan["bom"]
+        lines = [
+            f"Orca HSW Studio v{PLUGIN_VERSION} — Multi-Plate Kit ({ws.upper()})",
+            f"Wall: {plan['actual_w_mm']} x {plan['actual_h_mm']} mm | Bed: {bed_w_mm} x {bed_h_mm} mm",
+            f"Plates: {len(plates)} | Objects: {len(items)} | Packer: {engine}",
+            f"Panels: {bom['panels']} | 2-Way Connectors: {req_c2} | 4-Way Connectors: {req_c4}",
+            f"Screw Mounts: {bom['screw_mounts']} | Est. PLA: {bom['est_total_grams']} g",
+            "Connectors exported: 100% INTEGRAL (zero truncation).",
+            "Every plate_XX.3mf fits inside your build plate with printer profile preserved.",
+        ]
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for p_idx in sorted(plates):
+                z.writestr(f"plate_{p_idx+1:02d}.3mf", export_multi_object_3mf_bytes(plates[p_idx]))
+            z.writestr("BOM.txt", "\n".join(lines) + "\n")
+        raw = buf.getvalue()
+        return raw, {
+            "object_count": len(items),
+            "plates": len(plates),
+            "plan": plan,
+            "bytes": len(raw),
+            "packer": engine,
+            "connectors_2way_exported": req_c2,
+            "connectors_4way_exported": req_c4,
+            "connectors_truncated": False,
+        }
 
     @staticmethod
     def convert_mesh_to_wall_accessory(
@@ -1227,32 +1751,21 @@ class HSWGeometryEngine:
         anti_elephant_chamfer: float = 0.40,
         use_spring_clip: bool = False,
     ) -> MeshBuilder:
-        """
-        v2.0.0 Killer Feature: Take any 3D triangle mesh (N,3,3) from the active OrcaSlicer plate,
-        align a backing plate onto the chosen face, and attach pitch-aligned HSW (40.88mm) or openGrid (28mm) plugs!
-        """
+        """v2.4.0: Align a backing plate + pitch-aligned pointy-top HSW (23.6/47.2mm) or openGrid (28mm) hollow plugs."""
         arr = np.asarray(tris_xyz, dtype=np.float32)
         if arr.ndim != 3 or arr.shape[1:] != (3, 3) or len(arr) == 0:
             raise ValueError("Invalid source mesh triangles for conversion.")
-        # Normalize mesh so min(X,Y,Z) = (0,0,0)
         pts = arr.reshape(-1, 3)
         mn = pts.min(axis=0)
         shifted = arr - mn.reshape(1, 1, 3)
         mx = shifted.reshape(-1, 3).max(axis=0)
         sx, sy, sz = float(mx[0]), float(mx[1]), float(mx[2])
 
-        # Rotate mesh if user picked bottom (-Z) vs back (-Y) so the mount always builds cleanly on Z=0!
         if mount_face == "back_y":
-            # Map old -Y face to Z=0 (rotate +90 deg around X: x'=x, y'=z, z'=y)
             rot = np.empty_like(shifted)
-            rot[:, :, 0] = shifted[:, :, 0]
-            rot[:, :, 1] = shifted[:, :, 2]
-            rot[:, :, 2] = shifted[:, :, 1]
-            # Flip winding to keep outward normals after reflection? Use proper +90deg X rotation: (x, -z, y) -> shift y by +sz
             rot[:, :, 0] = shifted[:, :, 0]
             rot[:, :, 1] = sz - shifted[:, :, 2]
             rot[:, :, 2] = shifted[:, :, 1]
-            # Proper rotation preserves determinant +1!
             work = rot
             w_x, w_y = sx, sz
         else:
@@ -1264,33 +1777,56 @@ class HSWGeometryEngine:
         z_lift = plug_h + plate_h
 
         mb = MeshBuilder()
-        # Lift original model onto z_lift so plugs sit cleanly at z=0..plug_h and backplate at plug_h..z_lift
         lifted = work.copy()
-        lifted[:, :, 2] += z_lift - 0.4  # 0.4mm overlap for solid fusion
+        lifted[:, :, 2] += z_lift - 0.4
         mb.add_triangles(lifted)
 
-        # Solid backing pad fusing plugs to model
-        pad_w = max(24.0, min(w_x, w_x))
+        pad_w = max(24.0, w_x)
         pad_h = max(24.0, min(w_y, 28.0))
         cy_pad = w_y * 0.5
         mb.add_box(0.0, max(0.0, cy_pad - pad_h * 0.5), plug_h, pad_w, min(w_y, cy_pad + pad_h * 0.5), z_lift)
 
-        # Auto-compute pitch-aligned plugs across X width
         step_x = OPENGRID_PITCH if wall_system == "opengrid" else (MULTIBOARD_PITCH if wall_system == "multiboard" else (SKADIS_PITCH_X if wall_system == "skadis" else (HSW_PITCH_X * 2.0)))
-        n_plugs = max(1, int((pad_w - 20.0) // step_x) + 1)
+        n_plugs = max(1, int((pad_w - 22.0) // step_x) + 1)
         start_x = 0.5 * (pad_w - (n_plugs - 1) * step_x)
+        c_ch = min(0.8, max(0.35, anti_elephant_chamfer))
         for i in range(n_plugs):
             px = start_x + i * step_x
             if wall_system == "opengrid":
                 plug_s = max(19.5, OPENGRID_HOLE - clearance_mm)
-                mb.add_prism(square_vertices(px, cy_pad, plug_s), 0.0, plug_h, bottom_chamfer=anti_elephant_chamfer)
+                inner_s = max(12.5, plug_s - 5.2)
+                mb.add_tapered_hollow_ring_prism(
+                    [rounded_square_vertices(px, cy_pad, plug_s - 2.0 * c_ch, 1.6), rounded_square_vertices(px, cy_pad, plug_s, 1.8), rounded_square_vertices(px, cy_pad, plug_s, 1.8)],
+                    [rounded_square_vertices(px, cy_pad, inner_s, 1.2), rounded_square_vertices(px, cy_pad, inner_s, 1.2), rounded_square_vertices(px, cy_pad, inner_s, 1.2)],
+                    [0.0, c_ch, plug_h],
+                )
+            elif wall_system == "multiboard":
+                plug_m = max(16.8, MULTIBOARD_HOLE_FLAT - clearance_mm)
+                inner_m = max(11.6, plug_m - 5.2)
+                mb.add_tapered_hollow_ring_prism(
+                    [octagon_vertices(px, cy_pad, plug_m - 2.0 * c_ch), octagon_vertices(px, cy_pad, plug_m), octagon_vertices(px, cy_pad, plug_m)],
+                    [octagon_vertices(px, cy_pad, inner_m), octagon_vertices(px, cy_pad, inner_m), octagon_vertices(px, cy_pad, inner_m)],
+                    [0.0, c_ch, plug_h],
+                )
+            elif wall_system == "skadis":
+                # Native IKEA SKADIS L-hook: 5.3mm throat passing through 5.0mm board + 3.0mm downward retaining tail
+                mb.add_box(px - 2.3, cy_pad - 2.4, 2.8, px + 2.3, cy_pad + 2.4, plug_h + 0.2)
+                mb.add_box(px - 2.3, cy_pad - 11.4, 0.0, px + 2.3, cy_pad + 2.4, 3.0)
             elif use_spring_clip:
+                # Real 2.8mm compliant cantilever spring arms with 0.20mm barbs (no solid blocks!)
                 plug_f = max(18.6, HSW_INSERT_OUTER_FLAT - clearance_mm)
-                mb.add_box(px - plug_f * 0.5, cy_pad - 6.2, 0.0, px - 2.2, cy_pad + 6.2, plug_h)
-                mb.add_box(px + 2.2, cy_pad - 6.2, 0.0, px + plug_f * 0.5, cy_pad + 6.2, plug_h)
+                half = plug_f * 0.5
+                mb.add_box(px - half, cy_pad - 5.2, 0.0, px - half + 2.8, cy_pad + 5.2, plug_h)
+                mb.add_box(px + half - 2.8, cy_pad - 5.2, 0.0, px + half, cy_pad + 5.2, plug_h)
+                mb.add_box(px - half - 0.20, cy_pad - 4.4, 0.4, px - half, cy_pad + 4.4, 2.2)
+                mb.add_box(px + half, cy_pad - 4.4, 0.4, px + half + 0.20, cy_pad + 4.4, 2.2)
             else:
                 plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
-                mb.add_prism(hex_vertices(px, cy_pad, plug_f, True), 0.0, plug_h, bottom_chamfer=anti_elephant_chamfer)
+                mb.add_tapered_hollow_ring_prism(
+                    [hex_vertices(px, cy_pad, plug_f - 2.0 * c_ch, False), hex_vertices(px, cy_pad, plug_f, False), hex_vertices(px, cy_pad, plug_f, False)],
+                    [hex_vertices(px, cy_pad, HSW_INSERT_INNER_FLAT, False), hex_vertices(px, cy_pad, HSW_INSERT_INNER_FLAT, False), hex_vertices(px, cy_pad, HSW_INSERT_INNER_FLAT, False)],
+                    [0.0, c_ch, plug_h],
+                )
         return mb
 
     @staticmethod
@@ -1303,53 +1839,43 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> MeshBuilder:
-        """v2.0.0 New Feature #1: Hex bit organizer (1/4\" 6.35mm or 4mm precision) with neodymium magnet pockets."""
+        """v2.4.0: Hex bit organizer with neodymium magnet pockets + vertical rear dovetail rails & matching hollow wall plugs (0 supports)."""
         mb = MeshBuilder()
         n = max(2, min(16, int(bit_count)))
-        bit_flat = max(4.0, float(bit_size_mm)) + 0.35  # smooth hex socket clearance
+        bit_flat = max(4.0, float(bit_size_mm)) + 0.35
         cell_outer = bit_flat + 4.4
         step = cell_outer - 1.2
         total_w = (n - 1) * step + cell_outer + 6.0
         block_h = 18.0
-        base_d = max(18.0, cell_outer + 6.0)
         mag_r = max(2.0, float(magnet_d_mm) * 0.5 + 0.15)
         mag_h = min(5.0, max(1.0, float(magnet_h_mm) + 0.2))
 
-        # Back mounting flange
         mb.add_box(0.0, 0.0, 0.0, total_w, 6.0, block_h)
-        # Individual hex bit sockets with bottom neodymium magnet pockets
         start_x = 0.5 * (total_w - (n - 1) * step)
         cy = 6.0 + cell_outer * 0.55
         for i in range(n):
             bx = start_x + i * step
-            # Lower magnet pocket collar (z=0..mag_h)
             mb.add_hollow_ring_prism(
-                hex_vertices(bx, cy, cell_outer, True),
-                hex_vertices(bx, cy, min(cell_outer - 2.0, mag_r * 2.0), True),
+                hex_vertices(bx, cy, cell_outer, False),
+                hex_vertices(bx, cy, min(cell_outer - 2.0, mag_r * 2.0), False),
                 0.0, mag_h,
             )
-            # Thin magnet retainer floor (z=mag_h..mag_h+1.2)
-            mb.add_prism(hex_vertices(bx, cy, cell_outer, True), mag_h, mag_h + 1.2)
-            # Upper hex bit socket (z=mag_h+1.2..block_h)
+            mb.add_prism(hex_vertices(bx, cy, cell_outer, False), mag_h, mag_h + 1.2)
             mb.add_hollow_ring_prism(
-                hex_vertices(bx, cy, cell_outer, True),
-                hex_vertices(bx, cy, bit_flat, True),
+                hex_vertices(bx, cy, cell_outer, False),
+                hex_vertices(bx, cy, bit_flat, False),
                 mag_h + 1.2, block_h,
             )
-            # Bridge to back flange
             mb.add_box(bx - 4.0, 5.0, 0.0, bx + 4.0, cy - cell_outer * 0.35, block_h)
 
-        # Pitch-aligned wall plugs on top of back flange
+        # Rear vertical dovetail rails on back face (y=0, perpendicular to bit sockets!) + matching wall plugs on Z=0
         step_x = OPENGRID_PITCH if wall_system == "opengrid" else (HSW_PITCH_X * 2.0)
         n_plugs = max(1, int((total_w - 20.0) // step_x) + 1)
         s_px = 0.5 * (total_w - (n_plugs - 1) * step_x)
-        plug_h = OPENGRID_DEPTH_STD if wall_system == "opengrid" else HSW_DEPTH_STD
         for i in range(n_plugs):
             px = s_px + i * step_x
-            if wall_system == "opengrid":
-                mb.add_prism(square_vertices(px, 3.0, max(19.5, OPENGRID_HOLE - clearance_mm)), block_h, block_h + plug_h, top_chamfer=anti_elephant_chamfer)
-            else:
-                mb.add_prism(hex_vertices(px, 3.0, max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm), True), block_h, block_h + plug_h, top_chamfer=anti_elephant_chamfer)
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, block_h)
+            _add_dovetail_wall_plug(mb, px, -20.0, wall_system, clearance_mm, anti_elephant_chamfer)
         return mb
 
     @staticmethod
@@ -1360,19 +1886,17 @@ class HSWGeometryEngine:
         clearance_mm: float = 0.10,
         anti_elephant_chamfer: float = 0.40,
     ) -> MeshBuilder:
-        """v2.0.0 New Feature #2: Snap-in multi-channel cable clip & routing comb (no unplugging required)."""
+        """v2.4.0: Multi-channel cable comb with rear vertical dovetail rails + matching hollow wall plugs (0 supports)."""
         mb = MeshBuilder()
         n = max(1, min(6, int(channels)))
         cd = max(4.0, min(18.0, float(cable_diam_mm)))
         wall = 3.2
-        h = 14.0
+        h = 16.0
         total_w = n * (cd + wall) + wall
         depth = cd + 8.0
 
-        # Back spine
         mb.add_box(0.0, 0.0, 0.0, total_w, 6.0, h)
-        # Snap-in C-clip fingers with narrowed front retention lip (0.72 * cable diameter)
-        lip_overhang = cd * 0.14
+        lip_overhang = min(0.45, max(0.30, cd * 0.045))  # ~0.35mm/side easy thumb snap
         for i in range(n + 1):
             x0 = i * (cd + wall)
             mb.add_box(x0, 6.0, 0.0, x0 + wall, 6.0 + depth, h)
@@ -1381,17 +1905,13 @@ class HSWGeometryEngine:
             if i > 0:
                 mb.add_box(x0 - lip_overhang, 6.0 + depth - 3.0, 0.0, x0, 6.0 + depth, h)
 
-        # Pitch-aligned wall plugs
         step_x = OPENGRID_PITCH if wall_system == "opengrid" else (HSW_PITCH_X * 2.0)
         n_plugs = max(1, int((total_w - 20.0) // step_x) + 1)
         s_px = 0.5 * (total_w - (n_plugs - 1) * step_x)
-        plug_h = OPENGRID_DEPTH_STD if wall_system == "opengrid" else HSW_DEPTH_STD
         for i in range(n_plugs):
             px = s_px + i * step_x
-            if wall_system == "opengrid":
-                mb.add_prism(square_vertices(px, 3.0, max(19.5, OPENGRID_HOLE - clearance_mm)), h, h + plug_h, top_chamfer=anti_elephant_chamfer)
-            else:
-                mb.add_prism(hex_vertices(px, 3.0, max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm), True), h, h + plug_h, top_chamfer=anti_elephant_chamfer)
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, h)
+            _add_dovetail_wall_plug(mb, px, -20.0, wall_system, clearance_mm, anti_elephant_chamfer)
         return mb
 
     @staticmethod
@@ -1399,68 +1919,157 @@ class HSWGeometryEngine:
         clearances: Sequence[float] = (-0.10, 0.00, 0.08, 0.15, 0.22),
         anti_elephant_chamfer: float = 0.4,
     ) -> MeshBuilder:
+        """v2.4.0: Pointy-top HSW tolerance test strip with real beveled retention lip & matching hollow plugs."""
         mb = MeshBuilder()
         wall = HSW_WALL_STD
         depth = HSW_DEPTH_STD
         outer_flat = HSW_INNER_FLAT + 2.0 * wall
-        plug_y = 36.0
+        plug_y = 34.0
+        c_ch = min(0.8, max(0.35, anti_elephant_chamfer))
         for idx, clr in enumerate(clearances):
             cx = idx * (outer_flat + 3.0)
-            mb.add_hollow_ring_prism(hex_vertices(cx, 0.0, outer_flat, True), hex_vertices(cx, 0.0, HSW_INNER_FLAT, True), 0.0, depth)
+            o_xy = hex_vertices(cx, 0.0, outer_flat, False)
+            mb.add_tapered_hollow_ring_prism(
+                [o_xy, o_xy, o_xy, o_xy],
+                [
+                    hex_vertices(cx, 0.0, HSW_INNER_FLAT + 0.30, False),
+                    hex_vertices(cx, 0.0, HSW_INNER_FLAT - 0.25, False),
+                    hex_vertices(cx, 0.0, HSW_INNER_FLAT, False),
+                    hex_vertices(cx, 0.0, HSW_INNER_FLAT, False),
+                ],
+                [0.0, 0.8, 1.6, depth],
+            )
             if idx < len(clearances) - 1:
-                mb.add_box(cx + outer_flat * 0.45, -3.5, 0.0, cx + outer_flat + 3.0 - outer_flat * 0.45, 3.5, depth)
+                mb.add_box(cx + outer_flat * 0.48, -3.5, 0.0, cx + outer_flat + 3.0 - outer_flat * 0.48, 3.5, depth)
+            # Thin snap-off breakaway sprue bridging cell to test plug (1 single connected solid on bed!)
+            mb.add_box(cx - 1.0, 12.2, 0.0, cx + 1.0, plug_y - 10.6, 1.2)
             plug_flat = max(18.5, HSW_INSERT_OUTER_FLAT - float(clr))
-            mb.add_prism(hex_vertices(cx, plug_y, plug_flat, True), 0.0, depth + 1.5, bottom_chamfer=anti_elephant_chamfer, top_chamfer=0.4)
-            for pip in range(idx + 1):
-                px = cx - (idx * 1.4) + pip * 2.8
-                mb.add_box(px - 0.6, plug_y - 1.0, depth + 1.5, px + 0.6, plug_y + 1.0, depth + 2.3)
+            mb.add_tapered_hollow_ring_prism(
+                [
+                    hex_vertices(cx, plug_y, plug_flat + 2.2, False),
+                    hex_vertices(cx, plug_y, plug_flat + 2.2, False),
+                    hex_vertices(cx, plug_y, plug_flat, False),
+                    hex_vertices(cx, plug_y, plug_flat, False),
+                    hex_vertices(cx, plug_y, plug_flat - 2.0 * c_ch, False),
+                ],
+                [
+                    hex_vertices(cx, plug_y, HSW_INSERT_INNER_FLAT, False),
+                    hex_vertices(cx, plug_y, HSW_INSERT_INNER_FLAT, False),
+                    hex_vertices(cx, plug_y, HSW_INSERT_INNER_FLAT, False),
+                    hex_vertices(cx, plug_y, HSW_INSERT_INNER_FLAT, False),
+                    hex_vertices(cx, plug_y, HSW_INSERT_INNER_FLAT, False),
+                ],
+                [0.0, 1.6, 1.65, 1.6 + depth - c_ch, 1.6 + depth],
+            )
         return mb
 
     @staticmethod
     def build_connector(kind: str = "2way", clearance_mm: float = 0.10, screw_diameter_mm: float = 4.0, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """
+        v2.4.0: Official RostaP-compatible HOLLOW Pointy-Top HSW Connectors.
+        - 1way/2way/4way: Hollow 13.4mm bore all the way through (keeps cells usable!) + hex flanges + narrow bridge straps.
+        - screw_m3/screw_m4: True pass-through countersunk screw bore from Z=0 to Z=total_h.
+        """
         mb = MeshBuilder()
         plug_flat = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
-        plug_h = HSW_DEPTH_STD + 0.4
-        flange_h = 2.6
-        if kind == "1way":
-            positions = [(0.0, 0.0)]
-        elif kind == "2way":
-            positions = [(0.0, 0.0), (0.0, HSW_PITCH_Y)]
-        elif kind == "4way":
-            positions = [hex_cell_center(0, 0), hex_cell_center(0, 1), hex_cell_center(1, 0), hex_cell_center(1, 1)]
-        else:
-            positions = [(0.0, 0.0)]
+        inner_flat = HSW_INSERT_INNER_FLAT
+        plug_h = HSW_DEPTH_STD - 0.2  # 7.8mm sits flush inside 8.0mm HSW panel
+        flange_h = 1.8
+        flange_flat = 22.6
+        c_ch = min(0.8, max(0.35, anti_elephant_chamfer))
 
-        if len(positions) > 1:
-            xs = [p[0] for p in positions]; ys = [p[1] for p in positions]
-            mb.add_box(min(xs) - 7.5, min(ys) - 7.5, 0.0, max(xs) + 7.5, max(ys) + 7.5, flange_h)
+        if kind == "2way":
+            positions = [hex_cell_center(0, 0), hex_cell_center(1, 0)]
+            bridges = [(positions[0], positions[1])]
+        elif kind == "4way":
+            p00, p10 = hex_cell_center(0, 0), hex_cell_center(1, 0)
+            p01, p11 = hex_cell_center(0, 1), hex_cell_center(1, 1)
+            positions = [p00, p10, p01, p11]
+            bridges = [(p00, p10), (p01, p11), (p00, p01), (p10, p01), (p10, p11)]
         else:
-            mb.add_prism(hex_vertices(0.0, 0.0, plug_flat + 2.8, True), 0.0, flange_h, bottom_chamfer=0.3)
+            positions = [(0.0, 0.0)]
+            bridges = []
+
+        # Narrow connecting straps between adjacent hex flanges (no giant solid slab blocking wall cells)
+        for (x0, y0), (x1, y1) in bridges:
+            dx, dy = x1 - x0, y1 - y0
+            dist = math.hypot(dx, dy)
+            if dist < 1e-3:
+                continue
+            ux, uy = dx / dist, dy / dist
+            nx, ny = -uy * 2.2, ux * 2.2
+            t0 = flange_flat * 0.42
+            ax, ay = x0 + ux * t0, y0 + uy * t0
+            bx, by = x1 - ux * t0, y1 - uy * t0
+            mb.add_prism(
+                [(ax + nx, ay + ny), (bx + nx, by + ny), (bx - nx, by - ny), (ax - nx, ay - ny)],
+                0.0, flange_h,
+            )
 
         for cx, cy in positions:
             if kind in ("screw_m3", "screw_m4"):
-                hole_r = max(1.6, float(screw_diameter_mm) * 0.5 + 0.25)
-                mb.add_hollow_ring_prism(hex_vertices(cx, cy, plug_flat, True), hex_vertices(cx, cy, hole_r * 2.0, True), flange_h, flange_h + plug_h)
+                sd = max(3.0, float(screw_diameter_mm)) + 0.4
+                hd = min(plug_flat - 3.2, sd * 2.0 + 0.6)
+                mb.add_tapered_hollow_ring_prism(
+                    [
+                        hex_vertices(cx, cy, flange_flat, False),
+                        hex_vertices(cx, cy, flange_flat, False),
+                        hex_vertices(cx, cy, plug_flat, False),
+                        hex_vertices(cx, cy, plug_flat, False),
+                        hex_vertices(cx, cy, plug_flat - 2.0 * c_ch, False),
+                    ],
+                    [
+                        hex_vertices(cx, cy, hd, False),
+                        hex_vertices(cx, cy, hd, False),
+                        hex_vertices(cx, cy, sd, False),
+                        hex_vertices(cx, cy, sd, False),
+                        hex_vertices(cx, cy, sd, False),
+                    ],
+                    [0.0, flange_h, flange_h + 1.6, flange_h + plug_h - c_ch, flange_h + plug_h],
+                )
             else:
-                mb.add_prism(hex_vertices(cx, cy, plug_flat, True), flange_h, flange_h + plug_h, top_chamfer=anti_elephant_chamfer)
+                mb.add_tapered_hollow_ring_prism(
+                    [
+                        hex_vertices(cx, cy, flange_flat, False),
+                        hex_vertices(cx, cy, flange_flat, False),
+                        hex_vertices(cx, cy, plug_flat, False),
+                        hex_vertices(cx, cy, plug_flat, False),
+                        hex_vertices(cx, cy, plug_flat - 2.0 * c_ch, False),
+                    ],
+                    [
+                        hex_vertices(cx, cy, inner_flat, False),
+                        hex_vertices(cx, cy, inner_flat, False),
+                        hex_vertices(cx, cy, inner_flat, False),
+                        hex_vertices(cx, cy, inner_flat, False),
+                        hex_vertices(cx, cy, inner_flat, False),
+                    ],
+                    [0.0, flange_h, flange_h + 0.05, flange_h + plug_h - c_ch, flange_h + plug_h],
+                )
         return mb
 
     @staticmethod
     def build_spring_clip_kyz(base_style: str = "hex", clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """v2.4.0: Compliant dual-arm cantilever spring clip for pointy-top HSW (open center flex slot, ramped barbs)."""
         mb = MeshBuilder()
         plug_flat = max(18.6, HSW_INSERT_OUTER_FLAT - clearance_mm)
-        base_h = 2.8
-        clip_h = HSW_DEPTH_STD + 0.6
+        base_h = 2.2
+        clip_h = HSW_DEPTH_STD + 1.0
         if base_style == "rect":
-            mb.add_box(-11.0, -10.0, 0.0, 11.0, 10.0, base_h)
+            mb.add_box(-11.4, -10.5, 0.0, 11.4, 10.5, base_h)
         else:
-            mb.add_prism(hex_vertices(0.0, 0.0, plug_flat + 2.4, True), 0.0, base_h, bottom_chamfer=0.3)
-        mb.add_box(-plug_flat * 0.5, -6.5, base_h, -2.25, 6.5, base_h + clip_h)
-        mb.add_box(2.25, -6.5, base_h, plug_flat * 0.5, 6.5, base_h + clip_h)
-        barb = 0.45
-        mb.add_box(-plug_flat * 0.5 - barb, -5.0, base_h + clip_h - 2.2, -plug_flat * 0.5, 5.0, base_h + clip_h - 0.6)
-        mb.add_box(plug_flat * 0.5, -5.0, base_h + clip_h - 2.2, plug_flat * 0.5 + barb, 5.0, base_h + clip_h - 0.6)
-        mb.add_box(-1.6, -plug_flat * 0.42, base_h, 1.6, plug_flat * 0.42, base_h + clip_h - 1.2)
+            mb.add_prism(hex_vertices(0.0, 0.0, 22.8, False), 0.0, base_h, bottom_chamfer=0.3)
+        # Left & right thin compliant spring arms (2.8mm wall, 5.2mm open central flex gap — NO blocking crossbar!)
+        half = plug_flat * 0.5
+        arm_t = 2.8
+        arm_w = 5.5
+        mb.add_box(-half, -arm_w, base_h - OVERLAP_EPS, -half + arm_t, arm_w, base_h + clip_h)
+        mb.add_box(half - arm_t, -arm_w, base_h - OVERLAP_EPS, half, arm_w, base_h + clip_h)
+        # Ramped retention barbs at tips with OVERLAP_EPS into arms (1 fused solid!)
+        barb = 0.20
+        z_b0 = base_h + HSW_DEPTH_STD - 0.4
+        z_b1 = base_h + clip_h
+        mb.add_box(-half - barb, -arm_w + 0.8, z_b0, -half + OVERLAP_EPS, arm_w - 0.8, z_b1 - 0.5)
+        mb.add_box(half - OVERLAP_EPS, -arm_w + 0.8, z_b0, half + barb, arm_w - 0.8, z_b1 - 0.5)
         return mb
 
     @staticmethod
@@ -1479,140 +2088,249 @@ class HSWGeometryEngine:
         outer = inner + 4.8
         depth = HSW_DEPTH_STD
         n = max(1, min(3, int(units)))
-        for r in range(n):
-            mb.add_hollow_ring_prism(hex_vertices(0.0, r * (outer - 1.2), outer, True), hex_vertices(0.0, r * (outer - 1.2), inner, True), 0.0, depth)
-        top_y = (n - 1) * (outer - 1.2) + outer * 0.5
-        mb.add_box(-7.0, top_y - 1.0, 0.0, 7.0, top_y + 10.0, 3.2)
-        mb.add_box(-7.0, -outer * 0.5 - 10.0, 0.0, 7.0, -outer * 0.5 + 1.0, 3.2)
+        for c in range(n):
+            mb.add_hollow_ring_prism(hex_vertices(c * (outer - 1.2), 0.0, outer, False), hex_vertices(c * (outer - 1.2), 0.0, inner, False), 0.0, depth)
+        r_out = outer / math.sqrt(3.0)
+        mid_x = 0.5 * (n - 1) * (outer - 1.2)
+        mb.add_box(mid_x - 7.0, r_out - 1.2, 0.0, mid_x + 7.0, r_out + 9.0, 3.2)
+        mb.add_box(mid_x - 7.0, -r_out - 9.0, 0.0, mid_x + 7.0, -r_out + 1.2, 3.2)
         return mb
 
     @staticmethod
     def _plug_positions(mount_span: str) -> List[Tuple[float, float]]:
         if mount_span == "2v":
-            return [(0.0, 0.0), (0.0, HSW_PITCH_Y)]
+            return [(0.0, 0.0), (0.0, HSW_PITCH_Y * 2.0)]
         if mount_span == "2h":
-            return [(0.0, 0.0), (HSW_PITCH_X * 2.0, 0.0)]
+            return [(0.0, 0.0), (HSW_PITCH_X, 0.0)]
         if mount_span == "3h":
-            return [(0.0, 0.0), (HSW_PITCH_X * 2.0, 0.0), (HSW_PITCH_X * 4.0, 0.0)]
+            return [(0.0, 0.0), (HSW_PITCH_X, 0.0), (HSW_PITCH_X * 2.0, 0.0)]
         return [(0.0, 0.0)]
 
     @staticmethod
     def build_empty_insert(fit_mode: str = "panel_20mm", clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """v2.4.0: Official RostaP pointy-top empty insert (19.75mm outer -> 13.4mm inner bore, chamfered lead-in)."""
         mb = MeshBuilder()
         outer_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm) if fit_mode == "panel_20mm" else max(12.2, HSW_INSERT_INNER_FLAT - clearance_mm)
         inner_f = HSW_INSERT_INNER_FLAT if fit_mode == "panel_20mm" else 0.0
         depth = HSW_DEPTH_STD + 1.2
-        mb.add_hollow_ring_prism(hex_vertices(0.0, 0.0, outer_f + 2.2, True), hex_vertices(0.0, 0.0, max(5.0, inner_f), True), 0.0, 1.8)
+        c_ch = min(0.8, max(0.35, anti_elephant_chamfer))
         if inner_f > 0:
-            mb.add_hollow_ring_prism(hex_vertices(0.0, 0.0, outer_f, True), hex_vertices(0.0, 0.0, inner_f, True), 1.8, depth)
+            mb.add_tapered_hollow_ring_prism(
+                [
+                    hex_vertices(0.0, 0.0, outer_f + 2.4, False),
+                    hex_vertices(0.0, 0.0, outer_f + 2.4, False),
+                    hex_vertices(0.0, 0.0, outer_f, False),
+                    hex_vertices(0.0, 0.0, outer_f, False),
+                    hex_vertices(0.0, 0.0, outer_f - 2.0 * c_ch, False),
+                ],
+                [
+                    hex_vertices(0.0, 0.0, inner_f, False),
+                    hex_vertices(0.0, 0.0, inner_f, False),
+                    hex_vertices(0.0, 0.0, inner_f, False),
+                    hex_vertices(0.0, 0.0, inner_f, False),
+                    hex_vertices(0.0, 0.0, inner_f, False),
+                ],
+                [0.0, 1.8, 1.85, depth - c_ch, depth],
+            )
         else:
-            mb.add_prism(hex_vertices(0.0, 0.0, outer_f, True), 1.8, depth, top_chamfer=anti_elephant_chamfer)
+            mb.add_prism(hex_vertices(0.0, 0.0, outer_f + 2.2, False), 0.0, 1.8, bottom_chamfer=0.3)
+            mb.add_prism(hex_vertices(0.0, 0.0, outer_f, False), 1.8, depth, top_chamfer=c_ch)
         return mb
 
     @staticmethod
     def build_hook(double_hook: bool = False, hook_length_mm: float = 35.0, hook_thickness_mm: float = 7.0, mount_span: str = "1", fit_mode: str = "panel_20mm", clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """
+        v2.4.0: Heavy-duty J-Hook printed 100% FLAT ON Z=0 (ZERO floating flanges, ZERO supports!).
+        - Single-hook (1 / 2v): Printed flat on side with continuous layer lines from backplate into hook arm + dovetail HSW plugs on Z=0.
+        - All spans: Flat backplate on bed with rear dovetail rails + matching hollow pointy-top HSW plugs right beside it.
+        """
         mb = MeshBuilder()
-        plug_f = max(12.0, (HSW_INSERT_OUTER_FLAT if fit_mode == "panel_20mm" else HSW_INSERT_INNER_FLAT) - clearance_mm)
-        positions = HSWGeometryEngine._plug_positions(mount_span)
-        xs = [p[0] for p in positions]; ys = [p[1] for p in positions]
-        plug_h = HSW_DEPTH_STD + 0.4
-        base_h = 3.6
-        z_front = plug_h + base_h
-        for cx, cy in positions:
-            mb.add_prism(hex_vertices(cx, cy, plug_f, True), 0.0, plug_h, bottom_chamfer=anti_elephant_chamfer)
-        mb.add_box(min(xs) - 9.0, min(ys) - 9.0, plug_h, max(xs) + 9.0, max(ys) + 9.0, z_front)
-        mid_x, mid_y = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
         ht = max(5.5, min(14.0, float(hook_thickness_mm)))
         hl = max(18.0, min(85.0, float(hook_length_mm)))
-        for ox in ([-10.0, 10.0] if double_hook else [0.0]):
-            hx = mid_x + ox
-            mb.add_box(hx - ht * 0.5, mid_y - ht * 0.5, z_front, hx + ht * 0.5, mid_y + ht * 0.5, z_front + hl)
-            mb.add_box(hx - ht * 0.5, mid_y - ht * 0.5, z_front + hl - ht, hx + ht * 0.5, mid_y + ht * 0.5 + 11.0, z_front + hl)
-            mb.add_box(hx - ht * 0.35, mid_y - ht * 0.5 - 5.0, z_front, hx + ht * 0.35, mid_y - ht * 0.5, z_front + min(12.0, hl * 0.4))
+        if not double_hook and mount_span in ("1", "2v"):
+            # Print lying FLAT ON ITS SIDE (Z=0..ht) — 100% support-free, maximum layer strength along hook load!
+            span_h = (HSW_PITCH_Y * 2.0 + 24.0) if mount_span == "2v" else 24.0
+            # Vertical backplate (X=0..4.5, Y=0..span_h, Z=0..ht)
+            mb.add_box(0.0, 0.0, 0.0, 4.5, span_h, ht)
+            # Horizontal hook arm protruding +X (Y=0..ht) + 45-deg gusset + upturned catch tip
+            mb.add_box(4.5, 0.0, 0.0, 4.5 + hl, ht, ht)
+            mb.add_box(4.5 + hl - ht, ht, 0.0, 4.5 + hl, ht + 11.0, ht)
+            # Gusset triangle prism under arm
+            g = min(14.0, hl * 0.4)
+            mb.add_prism([(4.5, ht), (4.5 + g, ht), (4.5, ht + g)], 0.0, ht)
+            # Dovetail plug rail(s) on back (-X) + matching hollow HSW wall plugs on Z=0
+            plug_ys = [span_h * 0.5] if mount_span == "1" else [12.0, 12.0 + HSW_PITCH_Y * 2.0]
+            for idx_p, py in enumerate(plug_ys):
+                # Male vertical dovetail extruded along Z (0-deg overhang!) protruding -X
+                mb.add_prism([
+                    (0.4, py - 4.5), (0.4, py + 4.5), (0.0, py + 4.5),
+                    (-3.4, py + 6.1), (-3.4, py - 6.1), (0.0, py - 4.5),
+                ], 0.0, ht)
+                _add_dovetail_wall_plug(mb, -24.0, py, "hsw", clearance_mm, anti_elephant_chamfer)
+            return mb
+
+        # Multi-hook or horizontal span: backplate flat on Z=0? No, stand backplate upright on Z=0, hook arms horizontal +Y!
+        n_plugs = 2 if mount_span in ("2h", "2v") else (3 if mount_span == "3h" else 1)
+        step_x = HSW_PITCH_X
+        w = max(32.0, (n_plugs - 1) * step_x + 24.0)
+        plate_h = 22.0
+        mb.add_box(0.0, 0.0, 0.0, w, 5.0, plate_h)
+        offsets = [w * 0.3, w * 0.7] if double_hook else [w * 0.5]
+        for hx in offsets:
+            mb.add_box(hx - ht * 0.5, 5.0, 0.0, hx + ht * 0.5, 5.0 + hl, ht)
+            mb.add_box(hx - ht * 0.5, 5.0 + hl - ht, ht, hx + ht * 0.5, 5.0 + hl, ht + 11.0)
+            # True 45-deg triangular gusset prism above hook arm into backplate
+            g_h = min(12.0, plate_h - ht)
+            if g_h > 2.0:
+                mb_g = MeshBuilder()
+                mb_g.add_prism([(4.8, ht - 0.2), (5.0 + g_h, ht - 0.2), (4.8, ht + g_h)], hx - ht * 0.35, hx + ht * 0.35)
+                tg = mb_g.build_array()
+                if len(tg) > 0:
+                    mb.add_triangles(np.stack([tg[:, :, 2], tg[:, :, 0], tg[:, :, 1]], axis=2))
+        start_x = 0.5 * (w - (n_plugs - 1) * step_x)
+        for i in range(n_plugs):
+            px = start_x + i * step_x
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, plate_h)
+            _add_dovetail_wall_plug(mb, px, -20.0, "hsw", clearance_mm, anti_elephant_chamfer)
         return mb
 
     @staticmethod
     def build_tool_holder(slots: int = 4, slot_width_mm: float = 12.0, clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """v2.4.0: Multi-slot tool rack on Z=0 with rear vertical dovetail rails (perpendicular to rack!) + hollow HSW plugs."""
         mb = MeshBuilder()
         slots = max(1, min(8, int(slots)))
         sw = max(6.0, min(28.0, float(slot_width_mm)))
         wall = 4.0
         total_w = slots * (sw + wall) + wall
         depth, h_plate = 30.0, 6.0
-        plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
-        mb.add_box(0.0, 0.0, 0.0, total_w, 10.0, h_plate + 8.0)
+        back_h = HSW_ROW_PAIR + 21.0
+        mb.add_box(0.0, 0.0, 0.0, total_w, 7.0, back_h)
         for i in range(slots + 1):
             x0 = i * (sw + wall)
-            mb.add_box(x0, 10.0, 0.0, x0 + wall, 10.0 + depth, h_plate)
+            mb.add_box(x0, 7.0 - OVERLAP_EPS, 0.0, x0 + wall, 7.0 + depth, h_plate)
         step_x = HSW_PITCH_X * 2.0
         n_plugs = max(1, int((total_w - 20.0) // step_x) + 1)
         start_x = 0.5 * (total_w - (n_plugs - 1) * step_x)
-        for p in range(n_plugs):
-            mb.add_prism(hex_vertices(start_x + p * step_x, 5.0, plug_f, True), h_plate + 8.0, h_plate + 8.0 + HSW_DEPTH_STD, top_chamfer=anti_elephant_chamfer)
+        for i in range(n_plugs):
+            px = start_x + i * step_x
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, back_h)
+            _add_dovetail_wall_plug(mb, px, -20.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=True)
+            _add_dovetail_wall_plug(mb, px, -44.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=False)
         return mb
 
     @staticmethod
     def build_mini_shelf(width_mm: float = 95.0, depth_mm: float = 65.0, label_lip_45: bool = True, clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """v2.4.0: Wall shelf flat on Z=0 with rear vertical dovetail rails (perpendicular to shelf!) + hollow HSW plugs."""
         mb = MeshBuilder()
         w = max(55.0, min(240.0, float(width_mm)))
         d = max(35.0, min(140.0, float(depth_mm)))
-        t, rim_h = 4.0, 12.0
-        plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
+        t, rim_h, back_h = 4.0, 12.0, HSW_ROW_PAIR + 21.0
         mb.add_box(0.0, 0.0, 0.0, w, d, t)
-        mb.add_box(0.0, 0.0, t, 3.0, d, t + rim_h)
-        mb.add_box(w - 3.0, 0.0, t, w, d, t + rim_h)
-        mb.add_box(0.0, d - 3.0, t, w, d, t + rim_h)
-        mb.add_box(0.0, 0.0, 0.0, w, 6.0, 22.0)
+        mb.add_box(0.0, 0.0, t, 3.2, d, t + rim_h)
+        mb.add_box(w - 3.2, 0.0, t, w, d, t + rim_h)
+        mb.add_box(0.0, d - 3.2, t, w, d, t + rim_h)
+        mb.add_box(0.0, 0.0, 0.0, w, 6.0, back_h)
         if label_lip_45:
-            mb.add_box(4.0, d, 0.0, w - 4.0, d + 4.5, 4.0)
-            mb.add_box(4.0, d + 2.5, 3.0, w - 4.0, d + 7.0, 11.5)
+            # True 45-deg angled front label face (support-free 45-deg incline along Y/Z)
+            lip_poly_yz = [(d - 0.5, 0.0), (d + 3.0, 0.0), (d + 9.5, 9.5), (d + 6.5, 11.5), (d - 0.5, 4.0)]
+            mb_lip = MeshBuilder()
+            mb_lip.add_prism(lip_poly_yz, 3.2, w - 3.2)
+            t_lip = mb_lip.build_array()
+            if len(t_lip) > 0:
+                rot_lip = np.stack([t_lip[:, :, 2], t_lip[:, :, 0], t_lip[:, :, 1]], axis=2)
+                mb.add_triangles(rot_lip)
+        # Dual-row vertical HSW anchoring (40.88mm pitch): bottom plug with gravity stop + upper pass-through plug
         step_x = HSW_PITCH_X * 2.0
         n_plugs = max(2, int((w - 22.0) // step_x) + 1)
         start_x = 0.5 * (w - (n_plugs - 1) * step_x)
         for i in range(n_plugs):
-            mb.add_prism(hex_vertices(start_x + i * step_x, 3.0, plug_f, True), 22.0, 22.0 + HSW_DEPTH_STD, top_chamfer=anti_elephant_chamfer)
+            px = start_x + i * step_x
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, back_h)
+            _add_dovetail_wall_plug(mb, px, -20.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=True)
+            _add_dovetail_wall_plug(mb, px, -44.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=False)
         return mb
 
     @staticmethod
     def build_gridfinity_shelf(gf_x: int = 2, gf_y: int = 1, clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """v2.4.0: Gridfinity 42mm wall shelf flat on Z=0 with rear vertical dovetail rails + hollow HSW plugs."""
         mb = MeshBuilder()
         gx, gy = max(1, min(4, int(gf_x))), max(1, min(2, int(gf_y)))
-        w, d = gx * GRIDFINITY_PITCH + 6.0, gy * GRIDFINITY_PITCH + 6.0
-        base_t, socket_rim_h = 4.4, 5.0
-        plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
+        # True Gridfinity 42.0mm pitch sockets with 41.75mm top opening (accepts 41.5mm bins!) & 45-deg chamfered seat
+        pad = 3.0
+        back_t = 7.0
+        w = gx * GRIDFINITY_PITCH + 2.0 * pad
+        d = back_t + gy * GRIDFINITY_PITCH + pad
+        base_t, socket_h, back_h = 4.2, 4.6, HSW_ROW_PAIR + 21.0
         mb.add_box(0.0, 0.0, 0.0, w, d, base_t)
-        for ix in range(gx + 1):
-            rx = 3.0 + ix * GRIDFINITY_PITCH
-            mb.add_box(rx - 1.4, 3.0, base_t, rx + 1.4, d - 3.0, base_t + socket_rim_h)
-        for iy in range(gy + 1):
-            ry = 3.0 + iy * GRIDFINITY_PITCH
-            mb.add_box(3.0, ry - 1.4, base_t, w - 3.0, ry + 1.4, base_t + socket_rim_h)
-        mb.add_box(0.0, 0.0, 0.0, w, 7.0, 24.0)
+        for ix in range(gx):
+            for iy in range(gy):
+                cx = pad + (ix + 0.5) * GRIDFINITY_PITCH
+                cy = back_t + (iy + 0.5) * GRIDFINITY_PITCH
+                o_sq = rounded_square_vertices(cx, cy, GRIDFINITY_PITCH + 0.12, radius=0.4)
+                mb.add_tapered_hollow_ring_prism(
+                    [o_sq, o_sq, o_sq],
+                    [
+                        rounded_square_vertices(cx, cy, 37.2, radius=2.0),
+                        rounded_square_vertices(cx, cy, 41.75, radius=3.2),
+                        rounded_square_vertices(cx, cy, 41.85, radius=3.2),
+                    ],
+                    [base_t - 0.1, base_t + 2.4, base_t + socket_h],
+                )
+        # Perimeter lip enclosing the Gridfinity grid + tall backplate + lower wall-stabilizer bar
+        mb.add_box(0.0, 0.0, 0.0, w, back_t, back_h)
+        mb.add_box(0.0, back_t, base_t - 0.1, pad + 0.1, d, base_t + socket_h)
+        mb.add_box(w - pad - 0.1, back_t, base_t - 0.1, w, d, base_t + socket_h)
+        mb.add_box(0.0, d - pad - 0.1, base_t - 0.1, w, d, base_t + socket_h)
         step_x = HSW_PITCH_X * 2.0
         n_plugs = max(2, int((w - 22.0) // step_x) + 1)
         start_x = 0.5 * (w - (n_plugs - 1) * step_x)
         for i in range(n_plugs):
-            mb.add_prism(hex_vertices(start_x + i * step_x, 3.5, plug_f, True), 24.0, 24.0 + HSW_DEPTH_STD, top_chamfer=anti_elephant_chamfer)
+            px = start_x + i * step_x
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, back_h)
+            _add_dovetail_wall_plug(mb, px, -20.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=True)
+            _add_dovetail_wall_plug(mb, px, -44.0, "hsw", clearance_mm, anti_elephant_chamfer, bottom_stop=False)
         return mb
 
     @staticmethod
     def build_skadis_adapter(skadis_slots: int = 2, clearance_mm: float = 0.10, anti_elephant_chamfer: float = 0.4) -> MeshBuilder:
+        """
+        v2.4.0: True HSW-wall to IKEA SKADIS adapter:
+        - Rear HSW backplate (y=0..4.0) with vertical dovetail rails + hollow HSW wall plugs.
+        - 8.0mm end standoffs creating real hook-tail clearance behind the SKADIS face.
+        - Front 5.0mm-thick SKADIS board (y=12.0..17.0) with true 5.2x15.5mm vertical slots at exact 40.0mm pitch!
+        """
         mb = MeshBuilder()
         n = max(1, min(4, int(skadis_slots)))
-        w, h, t = max(56.0, (n - 1) * SKADIS_PITCH + 30.0), 26.0, 5.0
-        plug_f = max(18.5, HSW_INSERT_OUTER_FLAT - clearance_mm)
-        mb.add_box(0.0, 0.0, 0.0, w, h, t)
+        w = max(56.0, (n - 1) * SKADIS_PITCH + 36.0)
+        h = 26.0
+        # Rear HSW mounting backplate (y=0..4.0, z=0..h)
+        mb.add_box(0.0, 0.0, 0.0, w, 4.0, h)
+        # Left & right 8.0mm standoffs (y=4.0..12.1) leaving open clearance cavity behind the SKADIS slots
+        mb.add_box(0.0, 3.9, 0.0, 7.0, 12.1, h)
+        mb.add_box(w - 7.0, 3.9, 0.0, w, 12.1, h)
+        # Front 5.0mm IKEA SKADIS face (y=12.0..17.0) with true 5.2x15.5mm vertical slots (z=5.2..20.8) at 40mm pitch!
+        y0_f, y1_f = 12.0, 17.0
+        z_bot, z_top = 5.25, 20.75  # 15.5mm tall slot
+        mb.add_box(0.0, y0_f, 0.0, w, y1_f, z_bot)
+        mb.add_box(0.0, y0_f, z_top, w, y1_f, h)
         start_sx = 0.5 * (w - (n - 1) * SKADIS_PITCH)
+        slot_half = 2.6  # 5.2mm wide slot
+        cur_x = 0.0
         for i in range(n):
             sx = start_sx + i * SKADIS_PITCH
-            mb.add_box(sx - 6.5, 4.0, t, sx - 2.6, 22.0, t + 4.5)
-            mb.add_box(sx + 2.6, 4.0, t, sx + 6.5, 22.0, t + 4.5)
-            mb.add_box(sx - 6.5, 19.0, t, sx + 6.5, 22.0, t + 4.5)
+            if sx - slot_half > cur_x:
+                mb.add_box(cur_x, y0_f, z_bot - 0.1, sx - slot_half, y1_f, z_top + 0.1)
+            cur_x = sx + slot_half
+        if cur_x < w:
+            mb.add_box(cur_x, y0_f, z_bot - 0.1, w, y1_f, z_top + 0.1)
+        # Back (-Y) HSW vertical dovetail rails + matching hollow HSW plugs on Z=0
         step_x = HSW_PITCH_X * 2.0
         n_plugs = max(1, int((w - 20.0) // step_x) + 1)
         start_px = 0.5 * (w - (n_plugs - 1) * step_x)
         for i in range(n_plugs):
-            mb.add_prism(hex_vertices(start_px + i * step_x, h * 0.5, plug_f, True), t + 4.5, t + 4.5 + HSW_DEPTH_STD, top_chamfer=anti_elephant_chamfer)
+            px = start_px + i * step_x
+            mb.add_dovetail_rail_z(px, 0.0, 0.0, h)
+            _add_dovetail_wall_plug(mb, px, -20.0, "hsw", clearance_mm, anti_elephant_chamfer)
         return mb
 
 
@@ -1825,6 +2543,8 @@ select, input[type="number"] { width: 100%; padding: 6px 8px; border: 1px solid 
   <select id="cfgSys">
     <option value="hsw">Honeycomb Storage Wall — HSW (23.6 mm)</option>
     <option value="opengrid">openGrid Open-Source Wall (28.0 mm)</option>
+      <option value="multiboard">Multiboard Wall System (25.0 mm)</option>
+      <option value="skadis">IKEA SKÅDIS Pegboard (40.0 mm)</option>
   </select>
   <label id="cLblMode">🖥️ Plugin Display Mode:</label>
   <select id="cfgMode">
@@ -2190,8 +2910,8 @@ canvas { width: 100%; max-height: 220px; display: block; margin: 0 auto; cursor:
         <select id="accSpan">
           <option value="1">1 Hex / Bits 1/4\" (6.35mm)</option>
           <option value="2v">2 Hex Vert. / Bits 4mm Precisão</option>
-          <option value="2h">2 Hex Horiz. (40.88 mm)</option>
-          <option value="3h">3 Hex Horiz. (81.76 mm)</option>
+          <option value="2h">2 Hex Horiz. (23.6 mm)</option>
+          <option value="3h">3 Hex Horiz. (47.2 mm)</option>
         </select>
       </div>
     </div>
@@ -2594,7 +3314,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / Bits 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Bits 4mm Precisão",
-      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+      "2h": "2 Hex Horiz. (23.6 mm)", "3h": "3 Hex Horiz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Traseira (-Y → Parede)", "bottom_z": "Base (-Z → Parede)" }
   },
@@ -2615,7 +3335,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / 1/4\" Bits (6.35mm)", "2v": "2 Hex Vert. / 4mm Precision Bits",
-      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+      "2h": "2 Hex Horiz. (23.6 mm)", "3h": "3 Hex Horiz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Back Face (-Y → Wall)", "bottom_z": "Bottom Face (-Z → Wall)" }
   },
@@ -2636,7 +3356,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / Puntas 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Puntas 4mm Precisión",
-      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+      "2h": "2 Hex Horiz. (23.6 mm)", "3h": "3 Hex Horiz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Trasera (-Y → Pared)", "bottom_z": "Base (-Z → Pared)" }
   },
@@ -2657,7 +3377,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / 1/4\"-Bits (6.35mm)", "2v": "2 Hex Vert. / 4mm Präzisions-Bits",
-      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+      "2h": "2 Hex Horiz. (23.6 mm)", "3h": "3 Hex Horiz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Rückseite (-Y → Wand)", "bottom_z": "Unterseite (-Z → Wand)" }
   },
@@ -2678,7 +3398,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / Embouts 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Embouts 4mm Précision",
-      "2h": "2 Hex Horiz. (40.88 mm)", "3h": "3 Hex Horiz. (81.76 mm)"
+      "2h": "2 Hex Horiz. (23.6 mm)", "3h": "3 Hex Horiz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Face Arrière (-Y → Mur)", "bottom_z": "Face Inférieure (-Z → Mur)" }
   },
@@ -2699,7 +3419,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1 Hex / Bit 1/4\" (6.35mm)", "2v": "2 Hex Vert. / Bit 4mm Precisione",
-      "2h": "2 Hex Orizz. (40.88 mm)", "3h": "3 Hex Orizz. (81.76 mm)"
+      "2h": "2 Hex Orizz. (23.6 mm)", "3h": "3 Hex Orizz. (47.2 mm)"
     },
     mountFaceSel: { "back_y": "Retro (-Y → Parete)", "bottom_z": "Base (-Z → Parete)" }
   },
@@ -2720,7 +3440,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1六角 / 1/4\" 批头 (6.35mm)", "2v": "2竖六角 / 4mm 精密批头",
-      "2h": "2横六角 (40.88 mm)", "3h": "3横六角 (81.76 mm)"
+      "2h": "2横六角 (23.6 mm)", "3h": "3横六角 (47.2 mm)"
     },
     mountFaceSel: { "back_y": "背面 (-Y → 墙面)", "bottom_z": "底面 (-Z → 墙面)" }
   },
@@ -2741,7 +3461,7 @@ const I18N_OPTIONS = {
     },
     accSpan: {
       "1": "1六角 / 1/4\"ビット (6.35mm)", "2v": "縦2六角 / 4mm精密ビット",
-      "2h": "横2六角 (40.88 mm)", "3h": "横3六角 (81.76 mm)"
+      "2h": "横2六角 (23.6 mm)", "3h": "横3六角 (47.2 mm)"
     },
     mountFaceSel: { "back_y": "背面 (-Y → 壁面)", "bottom_z": "底面 (-Z → 壁面)" }
   }
@@ -2839,17 +3559,25 @@ function getSelectedBed() {
 }
 
 function updateBedFitBadge() {
-  const cols = Math.max(1, Math.min(24, Number(document.getElementById("pCols").value) || 7));
-  const rows = Math.max(1, Math.min(24, Number(document.getElementById("pRows").value) || 6));
-  const eco = document.getElementById("pEconomy").checked;
+  const cols = Math.max(1, Math.min(30, Number(document.getElementById("pCols").value) || 7));
+  const rows = Math.max(1, Math.min(30, Number(document.getElementById("pRows").value) || 6));
+  const frame = document.getElementById("pFrame") && document.getElementById("pFrame").checked;
+  const fPad = frame ? 8.0 : 0.0;
   let w, h;
   if (wallSystem === "opengrid") {
-    w = (cols * 28.0).toFixed(1);
-    h = (rows * 28.0).toFixed(1);
+    w = (cols * 28.0 + fPad).toFixed(1);
+    h = (rows * 28.0 + fPad).toFixed(1);
+  } else if (wallSystem === "multiboard") {
+    w = (cols * 25.0 + fPad).toFixed(1);
+    h = (rows * 25.0 + fPad).toFixed(1);
+  } else if (wallSystem === "skadis") {
+    w = (cols * 40.0 + 20.0 + fPad).toFixed(1);
+    h = (rows * 20.0 + fPad).toFixed(1);
   } else {
-    const outerR = (20.0 + 2.0 * (eco ? 1.4 : 1.8)) / Math.sqrt(3);
-    w = ((cols - 1) * 20.4382 + 2 * outerR).toFixed(1);
-    h = (rows * 23.6 + (cols > 1 ? 11.8 : 0)).toFixed(1);
+    const outerFlat = 23.72;
+    const outerR = outerFlat / Math.sqrt(3);
+    w = (cols * 23.6 + (rows > 1 ? 11.8 : 0) + 0.12 + fPad).toFixed(1);
+    h = ((rows - 1) * 20.4382 + 2 * outerR + fPad).toFixed(1);
   }
   const bed = getSelectedBed();
   const fits = Number(w) <= (bed.w - 4) && Number(h) <= (bed.h - 4);
@@ -2935,22 +3663,22 @@ function drawPreview() {
     return;
   }
 
-  const pitchY = 23.6, pitchX = pitchY * Math.sqrt(3) / 2, rOut = 13.6;
-  const totalW = (cols - 1) * pitchX + 2 * rOut + 12;
-  const totalH = rows * pitchY + pitchY * 0.5 + 12;
+  const pitchX = 23.6, pitchY = pitchX * Math.sqrt(3) / 2, rOut = 13.6;
+  const totalW = cols * pitchX + (rows > 1 ? pitchX * 0.5 : 0) + 12;
+  const totalH = (rows - 1) * pitchY + 2 * rOut + 12;
   const scale = Math.min((W - 20) / totalW, (H - 20) / totalH);
-  const offX = (W - totalW * scale) * 0.5 + (rOut + 6) * scale;
-  const offY = (H - totalH * scale) * 0.5 + (pitchY * 0.6 + 6) * scale;
-  for (let c = 0; c < cols; c++) {
-    for (let r = 0; r < rows; r++) {
-      const cx = offX + c * pitchX * scale;
-      const cy = offY + (r * pitchY + (c % 2 === 1 ? pitchY * 0.5 : 0)) * scale;
+  const offX = (W - totalW * scale) * 0.5 + (pitchX * 0.5 + 6) * scale;
+  const offY = (H - totalH * scale) * 0.5 + (rOut + 6) * scale;
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const cx = offX + (c * pitchX + (r % 2 === 1 ? pitchX * 0.5 : 0)) * scale;
+      const cy = offY + r * pitchY * scale;
       const key = c + "," + r;
       const isExcl = excludedSet.has(key);
       drawnCells.push({ cx, cy, rad: rOut * scale, key });
       ctx.beginPath();
       for (let i = 0; i < 6; i++) {
-        const ang = (i * 60) * Math.PI / 180;
+        const ang = (i * 60 + 30) * Math.PI / 180;
         const px = cx + rOut * scale * Math.cos(ang), py = cy + rOut * scale * Math.sin(ang);
         if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
       }
@@ -2987,7 +3715,7 @@ document.querySelectorAll(".rec-btn").forEach(btn => {
   });
 });
 
-const HSW_STORE_KEY = "orca_hsw_studio_v22_preset";
+const HSW_STORE_KEY = "orca_hsw_studio_v24_preset";
 document.getElementById("btnSaveLocal").addEventListener("click", () => {
   try {
     const snap = {
@@ -3029,7 +3757,7 @@ document.getElementById("hexCanvas").addEventListener("click", ev => {
 });
 
 ["pCols", "pRows"].forEach(id => document.getElementById(id).addEventListener("input", () => { excludedSet.clear(); drawPreview(); updateBedFitBadge(); }));
-["bedPreset", "wallW", "wallH", "pEconomy"].forEach(id => document.getElementById(id).addEventListener("change", recalcAutoSplit));
+["bedPreset", "wallW", "wallH", "pEconomy", "pFrame"].forEach(id => { const el = document.getElementById(id); if (el) el.addEventListener("change", recalcAutoSplit); });
 document.getElementById("btnClearCutouts").addEventListener("click", () => { excludedSet.clear(); drawPreview(); });
 
 document.getElementById("btnApplyAutoSplit").addEventListener("click", () => {
@@ -3380,8 +4108,8 @@ class HSWStudioController:
                 saved = HSWConfigStore.save(upd, cap=cap)
                 post_fn({"type": "config_saved", "clearance_mm": saved["clearance_mm"]})
             elif msg_type == "generate_3mf_kit":
-                ws = str(data.get("wall_system", "hsw"))
-                raw_3mf, meta = HSWGeometryEngine.build_wall_kit_3mf(
+                ws = _norm_ws(data.get("wall_system", "hsw"))
+                raw_3mf, meta = HSWGeometryEngine.build_wall_kit_plates(
                     wall_w_mm=float(data.get("wall_w_mm", 500.0)),
                     wall_h_mm=float(data.get("wall_h_mm", 350.0)),
                     bed_w_mm=float(data.get("bed_w_mm", 256.0)),
@@ -3392,7 +4120,7 @@ class HSWStudioController:
                     clearance_mm=float(data.get("clearance_mm", 0.10)),
                     anti_elephant_chamfer=float(data.get("anti_elephant_chamfer", 0.40)),
                 )
-                fname = f"{ws}_wall_kit_{int(data.get('wall_w_mm', 500))}x{int(data.get('wall_h_mm', 350))}.3mf"
+                fname = _safe_fname(f"{ws}_wall_kit_{int(data.get('wall_w_mm', 500))}x{int(data.get('wall_h_mm', 350))}_plates", "zip")
                 saved_path, b64_data, _ = _deliver_export_bytes(fname, raw_3mf, data)
                 post_fn({
                     "type": "file_ready",
@@ -3401,9 +4129,13 @@ class HSWStudioController:
                     "loaded_on_plate": False,
                     "object_count": meta["object_count"],
                     "file_b64": b64_data,
+                    "connectors_truncated": bool(meta.get("connectors_truncated", False)),
+                    "connectors_2way_exported": int(meta.get("connectors_2way_exported", 0)),
+                    "connectors_4way_exported": int(meta.get("connectors_4way_exported", 0)),
                 })
             elif msg_type == "generate_labels_3mf":
-                ws = str(data.get("wall_system", "hsw"))
+                ws_raw = str(data.get("wall_system", "hsw"))
+                ws = ws_raw if ws_raw in ("hsw", "opengrid", "multiboard", "skadis") else "hsw"
                 raw_3mf, meta = HSWGeometryEngine.build_wall_labels_3mf(
                     wall_system=ws,
                     texts=data.get("texts") or ["PLIERS", "WRENCHES", "M3"],
