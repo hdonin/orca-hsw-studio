@@ -1868,7 +1868,7 @@ class HSWGeometryEngine:
             )
             mb.add_box(bx - 4.0, 5.0, 0.0, bx + 4.0, cy - cell_outer * 0.35, block_h)
 
-        # Rear vertical dovetail rails on back face (y=0, perpendicular to bit sockets!) + matching wall plugs on Z=0
+        # Rear vertical dovetail rails on back face (y=0, perpendicular to bit pockets!) + matching wall plugs on Z=0
         step_x = OPENGRID_PITCH if wall_system == "opengrid" else (HSW_PITCH_X * 2.0)
         n_plugs = max(1, int((total_w - 20.0) // step_x) + 1)
         s_px = 0.5 * (total_w - (n_plugs - 1) * step_x)
@@ -2255,12 +2255,12 @@ class HSWGeometryEngine:
         """v2.4.0: Gridfinity 42mm wall shelf flat on Z=0 with rear vertical dovetail rails + hollow HSW plugs."""
         mb = MeshBuilder()
         gx, gy = max(1, min(4, int(gf_x))), max(1, min(2, int(gf_y)))
-        # True Gridfinity 42.0mm pitch sockets with 41.75mm top opening (accepts 41.5mm bins!) & 45-deg chamfered seat
+        # True Gridfinity 42.0mm pitch pockets with 41.75mm top opening (accepts 41.5mm bins!) & 45-deg chamfered seat
         pad = 3.0
         back_t = 7.0
         w = gx * GRIDFINITY_PITCH + 2.0 * pad
         d = back_t + gy * GRIDFINITY_PITCH + pad
-        base_t, socket_h, back_h = 4.2, 4.6, HSW_ROW_PAIR + 21.0
+        base_t, pocket_h, back_h = 4.2, 4.6, HSW_ROW_PAIR + 21.0
         mb.add_box(0.0, 0.0, 0.0, w, d, base_t)
         for ix in range(gx):
             for iy in range(gy):
@@ -2274,13 +2274,13 @@ class HSWGeometryEngine:
                         rounded_square_vertices(cx, cy, 41.75, radius=3.2),
                         rounded_square_vertices(cx, cy, 41.85, radius=3.2),
                     ],
-                    [base_t - 0.1, base_t + 2.4, base_t + socket_h],
+                    [base_t - 0.1, base_t + 2.4, base_t + pocket_h],
                 )
         # Perimeter lip enclosing the Gridfinity grid + tall backplate + lower wall-stabilizer bar
         mb.add_box(0.0, 0.0, 0.0, w, back_t, back_h)
-        mb.add_box(0.0, back_t, base_t - 0.1, pad + 0.1, d, base_t + socket_h)
-        mb.add_box(w - pad - 0.1, back_t, base_t - 0.1, w, d, base_t + socket_h)
-        mb.add_box(0.0, d - pad - 0.1, base_t - 0.1, w, d, base_t + socket_h)
+        mb.add_box(0.0, back_t, base_t - 0.1, pad + 0.1, d, base_t + pocket_h)
+        mb.add_box(w - pad - 0.1, back_t, base_t - 0.1, w, d, base_t + pocket_h)
+        mb.add_box(0.0, d - pad - 0.1, base_t - 0.1, w, d, base_t + pocket_h)
         step_x = HSW_PITCH_X * 2.0
         n_plugs = max(2, int((w - 22.0) // step_x) + 1)
         start_x = 0.5 * (w - (n_plugs - 1) * step_x)
@@ -4268,7 +4268,7 @@ def _deliver_export_bytes(fname: str, raw: bytes, data: Dict[str, Any]) -> Tuple
             target_dir = os.path.expanduser(custom_dir)
             os.makedirs(target_dir, exist_ok=True)
             target_path = os.path.join(target_dir, fname)
-            with open(target_path, "wb") as fh:
+            with io.open(target_path, "wb") as fh:
                 fh.write(raw)
             return target_path, "", True
         except Exception:
